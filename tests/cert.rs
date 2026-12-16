@@ -8,12 +8,9 @@ use sirang::cert::{cert_addr_from_quic, fetch_cert, load_or_fetch_cert, serve_ce
 #[tokio::test]
 async fn integration_serve_fetch_multiple_clients() {
     let pem = include_str!("../test_cert.pem").to_string();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-
-    serve_cert(addr, pem.clone()).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let addr = serve_cert("127.0.0.1:0".parse().unwrap(), pem.clone())
+        .await
+        .unwrap();
 
     let mut handles = Vec::new();
     for _ in 0..4 {
@@ -30,13 +27,14 @@ async fn integration_serve_fetch_multiple_clients() {
 #[tokio::test]
 async fn integration_load_or_fetch_roundtrip() {
     let pem = include_str!("../test_cert.pem").to_string();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cert_addr = listener.local_addr().unwrap();
-    drop(listener);
-    serve_cert(cert_addr, pem.clone()).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let cert_addr = serve_cert("127.0.0.1:0".parse().unwrap(), pem.clone())
+        .await
+        .unwrap();
 
-    let quic = SocketAddr::new(cert_addr.ip(), cert_addr.port().saturating_sub(CERT_PORT_OFFSET));
+    let quic = SocketAddr::new(
+        cert_addr.ip(),
+        cert_addr.port().saturating_sub(CERT_PORT_OFFSET),
+    );
     assert_eq!(cert_addr_from_quic(quic), cert_addr);
 
     let dir = std::env::temp_dir().join(format!("sirang_it_cert_{}", std::process::id()));

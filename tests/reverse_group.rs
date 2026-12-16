@@ -56,26 +56,24 @@ async fn http_get(addr: SocketAddr, host: &str, path: &str) -> (u16, Vec<u8>) {
     (status, buf)
 }
 
+async fn alloc_port() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    l.local_addr().unwrap()
+}
+
 #[tokio::test]
 async fn reverse_group_http_proxy_and_metrics() {
     let svc = spawn_tiny_http(b"hello-group").await;
 
+    let http_addr = alloc_port().await;
+    let mgmt_addr = alloc_port().await;
+    let quic_addr = alloc_port().await;
+
     let mut remote_cfg = RemoteConfig::new(&TunnelType::Reverse);
     remote_cfg.tls_cert = include_str!("../test_cert.pem").into();
     remote_cfg.tls_key = include_str!("../test_key.pem").into();
-    remote_cfg.quic_address = "127.0.0.1:0".parse().unwrap();
-    // Bind explicit ports for HTTP + management via listeners first
-    let http_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_addr = http_l.local_addr().unwrap();
-    drop(http_l);
-    let mgmt_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mgmt_addr = mgmt_l.local_addr().unwrap();
-    drop(mgmt_l);
-    let quic_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let quic_addr = quic_l.local_addr().unwrap();
-    drop(quic_l);
-
     remote_cfg.quic_address = quic_addr;
+    remote_cfg.cert_address = Some("127.0.0.1:0".parse().unwrap());
     remote_cfg.http_address = Some(http_addr);
     remote_cfg.management_address = Some(mgmt_addr);
     remote_cfg.set_default_group(
@@ -87,7 +85,6 @@ async fn reverse_group_http_proxy_and_metrics() {
     let ready = Arc::new(Notify::new());
     let ready2 = ready.clone();
     tokio::spawn(async move {
-        // small delay so ports are free
         tokio::time::sleep(Duration::from_millis(20)).await;
         ready2.notify_one();
         let _ = remote::start_remote(remote_cfg).await;
@@ -95,8 +92,7 @@ async fn reverse_group_http_proxy_and_metrics() {
     ready.notified().await;
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    let mut local_cfg = LocalConfig::default();
-    local_cfg.tunnel_type = TunnelType::Reverse;
+    let mut local_cfg = LocalConfig::new(&TunnelType::Reverse);
     local_cfg.remote_host = "localhost".into();
     local_cfg.remote_quic_server_addr = quic_addr;
     local_cfg.tls_cert = include_str!("../test_cert.pem").into();
@@ -131,22 +127,28 @@ async fn reverse_group_http_proxy_and_metrics() {
     assert!(metrics_text.contains("sirang_up 1"), "{metrics_text}");
     assert!(metrics_text.contains("sirang_proxy_requests_total"), "{metrics_text}");
     assert!(metrics_text.contains("registrations_total"), "{metrics_text}");
+    assert!(
+        metrics_text.contains("sirang_proxy_request_duration_seconds_count"),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("sirang_proxy_requests_inflight 0"),
+        "{metrics_text}"
+    );
 }
 
 #[tokio::test]
 async fn reverse_group_connect_password() {
     let svc = spawn_tiny_http(b"pw-ok").await;
 
+    let http_addr = alloc_port().await;
+    let quic_addr = alloc_port().await;
+
     let mut remote_cfg = RemoteConfig::new(&TunnelType::Reverse);
     remote_cfg.tls_cert = include_str!("../test_cert.pem").into();
     remote_cfg.tls_key = include_str!("../test_key.pem").into();
-    let http_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_addr = http_l.local_addr().unwrap();
-    drop(http_l);
-    let quic_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let quic_addr = quic_l.local_addr().unwrap();
-    drop(quic_l);
     remote_cfg.quic_address = quic_addr;
+    remote_cfg.cert_address = Some("127.0.0.1:0".parse().unwrap());
     remote_cfg.http_address = Some(http_addr);
     remote_cfg.connect_password = Some("s3cret".into());
     remote_cfg.set_default_group(
@@ -161,9 +163,20 @@ async fn reverse_group_connect_password() {
     });
     tokio::time::sleep(Duration::from_millis(150)).await;
 
+    // Missing password fails cleanly (no deadlock)
+    let mut missing = LocalConfig::new(&TunnelType::Reverse);
+    missing.remote_host = "localhost".into();
+    missing.remote_quic_server_addr = quic_addr;
+    missing.tls_cert = include_str!("../test_cert.pem").into();
+    missing.local_tcp_server_addr = svc;
+    missing.tunnel_group = Some("localhost".into());
+    let err = tokio::time::timeout(Duration::from_secs(3), local::start_local(missing))
+        .await
+        .expect("missing password should not hang");
+    assert!(err.is_err(), "missing password should fail");
+
     // Wrong password fails
-    let mut bad = LocalConfig::default();
-    bad.tunnel_type = TunnelType::Reverse;
+    let mut bad = LocalConfig::new(&TunnelType::Reverse);
     bad.remote_host = "localhost".into();
     bad.remote_quic_server_addr = quic_addr;
     bad.tls_cert = include_str!("../test_cert.pem").into();
@@ -174,8 +187,7 @@ async fn reverse_group_connect_password() {
     assert!(err.is_err(), "wrong password should fail");
 
     // Correct password works
-    let mut good = LocalConfig::default();
-    good.tunnel_type = TunnelType::Reverse;
+    let mut good = LocalConfig::new(&TunnelType::Reverse);
     good.remote_host = "localhost".into();
     good.remote_quic_server_addr = quic_addr;
     good.tls_cert = include_str!("../test_cert.pem").into();
@@ -193,19 +205,118 @@ async fn reverse_group_connect_password() {
 }
 
 #[tokio::test]
-async fn reverse_group_rejects_bad_auth() {
+async fn reverse_group_local_password_without_remote_password_does_not_deadlock() {
+    let svc = spawn_tiny_http(b"no-deadlock").await;
+
+    let http_addr = alloc_port().await;
+    let quic_addr = alloc_port().await;
+
     let mut remote_cfg = RemoteConfig::new(&TunnelType::Reverse);
     remote_cfg.tls_cert = include_str!("../test_cert.pem").into();
     remote_cfg.tls_key = include_str!("../test_key.pem").into();
-
-    let http_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_addr = http_l.local_addr().unwrap();
-    drop(http_l);
-    let quic_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let quic_addr = quic_l.local_addr().unwrap();
-    drop(quic_l);
-
     remote_cfg.quic_address = quic_addr;
+    remote_cfg.cert_address = Some("127.0.0.1:0".parse().unwrap());
+    remote_cfg.http_address = Some(http_addr);
+    remote_cfg.connect_password = None;
+    remote_cfg.set_default_group("localhost", vec!["localhost".into()], AuthConfig::default());
+
+    tokio::spawn(async move {
+        let _ = remote::start_remote(remote_cfg).await;
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let mut local_cfg = LocalConfig::new(&TunnelType::Reverse);
+    local_cfg.remote_host = "localhost".into();
+    local_cfg.remote_quic_server_addr = quic_addr;
+    local_cfg.tls_cert = include_str!("../test_cert.pem").into();
+    local_cfg.local_tcp_server_addr = svc;
+    local_cfg.tunnel_group = Some("localhost".into());
+    local_cfg.connect_password = Some("unused-password".into());
+
+    tokio::spawn(async move {
+        let _ = local::start_local(local_cfg).await;
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(3),
+        http_get(http_addr, "localhost", "/"),
+    )
+    .await
+    .expect("request should not hang")
+    ;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(body.windows(b"no-deadlock".len()).any(|w| w == b"no-deadlock"));
+}
+
+#[tokio::test]
+async fn reverse_group_client_disconnect_unregisters() {
+    let svc = spawn_tiny_http(b"alive").await;
+
+    let http_addr = alloc_port().await;
+    let mgmt_addr = alloc_port().await;
+    let quic_addr = alloc_port().await;
+
+    let mut remote_cfg = RemoteConfig::new(&TunnelType::Reverse);
+    remote_cfg.tls_cert = include_str!("../test_cert.pem").into();
+    remote_cfg.tls_key = include_str!("../test_key.pem").into();
+    remote_cfg.quic_address = quic_addr;
+    remote_cfg.cert_address = Some("127.0.0.1:0".parse().unwrap());
+    remote_cfg.http_address = Some(http_addr);
+    remote_cfg.management_address = Some(mgmt_addr);
+    remote_cfg.set_default_group("localhost", vec!["localhost".into()], AuthConfig::default());
+
+    tokio::spawn(async move {
+        let _ = remote::start_remote(remote_cfg).await;
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let mut local_cfg = LocalConfig::new(&TunnelType::Reverse);
+    local_cfg.remote_host = "localhost".into();
+    local_cfg.remote_quic_server_addr = quic_addr;
+    local_cfg.tls_cert = include_str!("../test_cert.pem").into();
+    local_cfg.local_tcp_server_addr = svc;
+    local_cfg.tunnel_group = Some("localhost".into());
+
+    let client_handle = tokio::spawn(async move {
+        let _ = local::start_local(local_cfg).await;
+    });
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let (status, _) = http_get(http_addr, "localhost", "/").await;
+    assert_eq!(status, 200);
+
+    // Abort local client; remote should detect disconnect or stream failure and unregister it.
+    client_handle.abort();
+    let _ = client_handle.await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (status, _) = http_get(http_addr, "localhost", "/").await;
+    assert_eq!(status, 502);
+
+    let mut s = TcpStream::connect(mgmt_addr).await.unwrap();
+    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut metrics_body = Vec::new();
+    s.read_to_end(&mut metrics_body).await.unwrap();
+    let metrics_text = String::from_utf8_lossy(&metrics_body);
+    assert!(
+        metrics_text.contains("sirang_tunnel_group_active_clients{group=\"localhost\"} 0"),
+        "{metrics_text}"
+    );
+}
+
+#[tokio::test]
+async fn reverse_group_rejects_bad_auth() {
+    let http_addr = alloc_port().await;
+    let quic_addr = alloc_port().await;
+
+    let mut remote_cfg = RemoteConfig::new(&TunnelType::Reverse);
+    remote_cfg.tls_cert = include_str!("../test_cert.pem").into();
+    remote_cfg.tls_key = include_str!("../test_key.pem").into();
+    remote_cfg.quic_address = quic_addr;
+    remote_cfg.cert_address = Some("127.0.0.1:0".parse().unwrap());
     remote_cfg.http_address = Some(http_addr);
     remote_cfg.set_default_group(
         "secure",
@@ -225,8 +336,7 @@ async fn reverse_group_rejects_bad_auth() {
     });
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    let mut local_cfg = LocalConfig::default();
-    local_cfg.tunnel_type = TunnelType::Reverse;
+    let mut local_cfg = LocalConfig::new(&TunnelType::Reverse);
     local_cfg.remote_host = "localhost".into();
     local_cfg.remote_quic_server_addr = quic_addr;
     local_cfg.tls_cert = include_str!("../test_cert.pem").into();

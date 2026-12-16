@@ -38,6 +38,7 @@ async fn forward_tunnel_echo() {
     remote_cfg.tls_cert = include_str!("../test_cert.pem").into();
     remote_cfg.tls_key = include_str!("../test_key.pem").into();
     remote_cfg.quic_address = quic_addr;
+    remote_cfg.cert_address = Some("127.0.0.1:0".parse().unwrap());
     remote_cfg.tcp_forward_address = Some(backend_addr);
 
     tokio::spawn(async move {
