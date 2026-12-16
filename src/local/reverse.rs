@@ -15,10 +15,7 @@ use hyper_util::rt::TokioIo;
 use s2n_quic::stream::BidirectionalStream;
 use std::error::Error;
 use std::net::SocketAddr;
-use tokio::{
-    net::TcpStream,
-    sync::mpsc::{channel, Sender},
-};
+use tokio::net::TcpStream;
 
 pub async fn reverse_local(
     mut config: LocalConfig,
@@ -58,25 +55,22 @@ pub async fn reverse_local(
         (command_stream, print_requests)
     };
 
-    let (close_channel_sender, mut close_channel_receiver) = channel::<()>(1);
-    tokio::spawn(handle_command_stream(command_stream, close_channel_sender));
+    let accept_loop = async {
+        while let Some(s) = quic_client.accept_bidirectional_stream().await? {
+            spawn_tunnel_handler(
+                s,
+                config.local_tcp_server_addr,
+                config.buffer_size,
+                use_http,
+                print_requests,
+            );
+        }
+        Ok::<(), Box<dyn Error + Send + Sync + 'static>>(())
+    };
 
-    loop {
-        let server_created_quic_bd_stream = tokio::select! {
-            bd_stream = quic_client.accept_bidirectional_stream() => match bd_stream? {
-                Some(s) => s,
-                None => break,
-            },
-            _ = close_channel_receiver.recv() => break,
-        };
-
-        spawn_tunnel_handler(
-            server_created_quic_bd_stream,
-            config.local_tcp_server_addr,
-            config.buffer_size,
-            use_http,
-            print_requests,
-        );
+    tokio::select! {
+        res = accept_loop => res?,
+        _ = handle_command_stream(command_stream) => {}
     }
 
     Ok(())
@@ -341,33 +335,38 @@ async fn send_to_local(
         .map_err(|e| format!("Failed to send request to local: {e}"))
 }
 
-async fn handle_command_stream(
-    command_stream: BidirectionalStream,
-    close_channel_sender: Sender<()>,
-) {
+async fn handle_command_stream(command_stream: BidirectionalStream) {
     let (mut receiver, mut sender) = command_stream.split();
-
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            if let Err(e) = proto::send_command(&mut sender, &ProtoCommand::Closed).await {
-                log::warn!("Could not send CLOSED to remote reverse tunnel instance: {e}");
+    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+    let mut ctrl_c_sent = false;
+    let mut recv_fut = std::pin::pin!(async {
+        while let Ok(Some(cmd)) = proto::recv_command(&mut receiver).await {
+            match cmd {
+                ProtoCommand::Closed => {
+                    log::info!("Remote tunnel instance has closed the connection");
+                    break;
+                }
+                ProtoCommand::Ack => {
+                    log::info!("Closing local instance");
+                    break;
+                }
+                _ => {}
             }
         }
     });
 
-    while let Ok(Some(cmd)) = proto::recv_command(&mut receiver).await {
-        match cmd {
-            ProtoCommand::Closed => {
-                log::info!("Remote tunnel instance has closed the connection");
-                break;
+    loop {
+        tokio::select! {
+            _ = &mut recv_fut => break,
+            res = &mut ctrl_c, if !ctrl_c_sent => {
+                ctrl_c_sent = true;
+                if res.is_ok() {
+                    if let Err(e) = proto::send_command(&mut sender, &ProtoCommand::Closed).await {
+                        log::warn!("Could not send CLOSED to remote reverse tunnel instance: {e}");
+                        break;
+                    }
+                }
             }
-            ProtoCommand::Ack => {
-                log::info!("Closing local instance");
-                break;
-            }
-            _ => {}
         }
     }
-
-    let _ = close_channel_sender.send(()).await;
 }
