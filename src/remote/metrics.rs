@@ -1,7 +1,7 @@
 //! Lightweight Prometheus-text metrics for the reverse remote instance.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -14,8 +14,8 @@ struct Inner {
     active_clients: HashMap<String, i64>,
     /// (host, group, status) -> count
     proxy_requests: HashMap<(String, String, u16), u64>,
-    /// (host, group) -> (count, total_micros)
-    proxy_latency: HashMap<(String, String), (u64, u64)>,
+    /// (host, group) -> (count, total_secs)
+    proxy_latency: HashMap<(String, String), (u64, f64)>,
     /// total accepted QUIC connections
     quic_accepts: u64,
     /// HTTP requests that failed before a status (framing/proxy errors)
@@ -26,8 +26,20 @@ struct Inner {
 pub struct Metrics {
     inner: Arc<Mutex<Inner>>,
     started: Arc<Instant>,
-    /// Fast path counter for scrape without lock contention on hot path optionals
-    requests_total: Arc<AtomicU64>,
+    /// Currently in-flight HTTP proxy requests.
+    requests_inflight: Arc<AtomicI64>,
+}
+
+/// RAII guard that increments `sirang_proxy_requests_inflight` on creation and
+/// decrements it on drop.
+pub struct InflightGuard {
+    counter: Arc<AtomicI64>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Default for Metrics {
@@ -41,7 +53,14 @@ impl Metrics {
         Self {
             inner: Arc::new(Mutex::new(Inner::default())),
             started: Arc::new(Instant::now()),
-            requests_total: Arc::new(AtomicU64::new(0)),
+            requests_inflight: Arc::new(AtomicI64::new(0)),
+        }
+    }
+
+    pub fn track_inflight(&self) -> InflightGuard {
+        self.requests_inflight.fetch_add(1, Ordering::Relaxed);
+        InflightGuard {
+            counter: self.requests_inflight.clone(),
         }
     }
 
@@ -68,8 +87,13 @@ impl Metrics {
         *e = (*e - 1).max(0);
     }
 
-    pub fn proxy_request(&self, host: &str, group: &str, status: u16, elapsed: std::time::Duration) {
-        self.requests_total.fetch_add(1, Ordering::Relaxed);
+    pub fn proxy_request(
+        &self,
+        host: &str,
+        group: &str,
+        status: u16,
+        elapsed: std::time::Duration,
+    ) {
         let mut g = self.inner.lock().unwrap();
         *g.proxy_requests
             .entry((host.to_string(), group.to_string(), status))
@@ -77,9 +101,9 @@ impl Metrics {
         let slot = g
             .proxy_latency
             .entry((host.to_string(), group.to_string()))
-            .or_insert((0, 0));
+            .or_insert((0, 0.0));
         slot.0 += 1;
-        slot.1 += elapsed.as_micros() as u64;
+        slot.1 += elapsed.as_secs_f64();
     }
 
     pub fn proxy_error(&self) {
@@ -103,16 +127,22 @@ impl Metrics {
             self.started.elapsed().as_secs_f64()
         ));
 
-        out.push_str("# HELP sirang_quic_connections_accepted_total QUIC connections accepted\n");
+        out.push_str(
+            "# HELP sirang_quic_connections_accepted_total QUIC connections accepted\n",
+        );
         out.push_str("# TYPE sirang_quic_connections_accepted_total counter\n");
         out.push_str(&format!(
             "sirang_quic_connections_accepted_total {}\n",
             g.quic_accepts
         ));
 
-        out.push_str("# HELP sirang_tunnel_group_registrations_total Tunnel group registration attempts\n");
+        out.push_str(
+            "# HELP sirang_tunnel_group_registrations_total Tunnel group registration attempts\n",
+        );
         out.push_str("# TYPE sirang_tunnel_group_registrations_total counter\n");
-        for ((group, result), n) in &g.registrations {
+        let mut regs: Vec<_> = g.registrations.iter().collect();
+        regs.sort_by(|a, b| a.0.cmp(b.0));
+        for ((group, result), n) in regs {
             out.push_str(&format!(
                 "sirang_tunnel_group_registrations_total{{group=\"{}\",result=\"{}\"}} {}\n",
                 escape(group),
@@ -121,9 +151,13 @@ impl Metrics {
             ));
         }
 
-        out.push_str("# HELP sirang_tunnel_group_active_clients Active registered clients per group\n");
+        out.push_str(
+            "# HELP sirang_tunnel_group_active_clients Active registered clients per group\n",
+        );
         out.push_str("# TYPE sirang_tunnel_group_active_clients gauge\n");
-        for (group, n) in &g.active_clients {
+        let mut clients: Vec<_> = g.active_clients.iter().collect();
+        clients.sort_by(|a, b| a.0.cmp(b.0));
+        for (group, n) in clients {
             out.push_str(&format!(
                 "sirang_tunnel_group_active_clients{{group=\"{}\"}} {}\n",
                 escape(group),
@@ -131,9 +165,13 @@ impl Metrics {
             ));
         }
 
-        out.push_str("# HELP sirang_proxy_requests_total Proxied HTTP requests by host, group, status\n");
+        out.push_str(
+            "# HELP sirang_proxy_requests_total Proxied HTTP requests by host, group, status\n",
+        );
         out.push_str("# TYPE sirang_proxy_requests_total counter\n");
-        for ((host, group, status), n) in &g.proxy_requests {
+        let mut reqs: Vec<_> = g.proxy_requests.iter().collect();
+        reqs.sort_by(|a, b| a.0.cmp(b.0));
+        for ((host, group, status), n) in reqs {
             out.push_str(&format!(
                 "sirang_proxy_requests_total{{host=\"{}\",group=\"{}\",status=\"{}\"}} {}\n",
                 escape(host),
@@ -143,19 +181,21 @@ impl Metrics {
             ));
         }
 
-        out.push_str("# HELP sirang_proxy_request_duration_microseconds_sum Total proxy latency\n");
-        out.push_str("# TYPE sirang_proxy_request_duration_microseconds_sum counter\n");
-        out.push_str("# HELP sirang_proxy_request_duration_microseconds_count Proxy request count for latency\n");
-        out.push_str("# TYPE sirang_proxy_request_duration_microseconds_count counter\n");
-        for ((host, group), (count, micros)) in &g.proxy_latency {
+        out.push_str(
+            "# HELP sirang_proxy_request_duration_seconds Proxy request latency in seconds\n",
+        );
+        out.push_str("# TYPE sirang_proxy_request_duration_seconds summary\n");
+        let mut latency: Vec<_> = g.proxy_latency.iter().collect();
+        latency.sort_by(|a, b| a.0.cmp(b.0));
+        for ((host, group), (count, secs)) in latency {
             out.push_str(&format!(
-                "sirang_proxy_request_duration_microseconds_sum{{host=\"{}\",group=\"{}\"}} {}\n",
+                "sirang_proxy_request_duration_seconds_sum{{host=\"{}\",group=\"{}\"}} {}\n",
                 escape(host),
                 escape(group),
-                micros
+                secs
             ));
             out.push_str(&format!(
-                "sirang_proxy_request_duration_microseconds_count{{host=\"{}\",group=\"{}\"}} {}\n",
+                "sirang_proxy_request_duration_seconds_count{{host=\"{}\",group=\"{}\"}} {}\n",
                 escape(host),
                 escape(group),
                 count
@@ -166,11 +206,13 @@ impl Metrics {
         out.push_str("# TYPE sirang_proxy_errors_total counter\n");
         out.push_str(&format!("sirang_proxy_errors_total {}\n", g.proxy_errors));
 
-        out.push_str("# HELP sirang_proxy_requests_inflight_total Fast counter of all proxy attempts\n");
-        out.push_str("# TYPE sirang_proxy_requests_inflight_total counter\n");
+        out.push_str(
+            "# HELP sirang_proxy_requests_inflight Currently in-flight HTTP proxy requests\n",
+        );
+        out.push_str("# TYPE sirang_proxy_requests_inflight gauge\n");
         out.push_str(&format!(
-            "sirang_proxy_requests_inflight_total {}\n",
-            self.requests_total.load(Ordering::Relaxed)
+            "sirang_proxy_requests_inflight {}\n",
+            self.requests_inflight.load(Ordering::Relaxed)
         ));
 
         out
@@ -178,7 +220,9 @@ impl Metrics {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 /// Start a background task serving Prometheus metrics and health on the management address.
@@ -265,6 +309,11 @@ mod tests {
         m.client_registered("localhost");
         m.client_registered("localhost");
         m.client_unregistered("localhost");
+        {
+            let _guard = m.track_inflight();
+            let during = m.render_prometheus();
+            assert!(during.contains("sirang_proxy_requests_inflight 1"));
+        }
         m.proxy_request("localhost", "localhost", 200, Duration::from_millis(5));
         m.proxy_request("localhost", "localhost", 502, Duration::from_millis(1));
         m.proxy_error();
@@ -276,15 +325,18 @@ mod tests {
         assert!(text.contains("sirang_tunnel_group_active_clients{group=\"localhost\"} 1"));
         assert!(text.contains("status=\"200\""));
         assert!(text.contains("sirang_proxy_errors_total 1"));
-        assert!(text.contains("sirang_proxy_request_duration_microseconds_count"));
+        assert!(text.contains("# TYPE sirang_proxy_request_duration_seconds summary"));
+        assert!(text.contains("sirang_proxy_request_duration_seconds_sum"));
+        assert!(text.contains("sirang_proxy_request_duration_seconds_count"));
+        assert!(text.contains("sirang_proxy_requests_inflight 0"));
     }
 
     #[test]
     fn test_escape_in_labels() {
         let m = Metrics::new();
-        m.registration("a\"b", "ok");
+        m.registration("a\"b\\c\nd", "ok");
         let text = m.render_prometheus();
-        assert!(text.contains("group=\"a\\\"b\""));
+        assert!(text.contains("group=\"a\\\"b\\\\c\\nd\""));
     }
 
     #[tokio::test]
@@ -322,6 +374,10 @@ mod tests {
         assert!(body.contains("text/plain"));
 
         let (st, body) = http_get(addr, "/healthz").await;
+        assert_eq!(st, 200);
+        assert!(body.contains("ok"));
+
+        let (st, body) = http_get(addr, "/health").await;
         assert_eq!(st, 200);
         assert!(body.contains("ok"));
 
