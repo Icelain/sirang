@@ -1,7 +1,7 @@
 use super::config::RemoteConfig;
-use super::groups::{SharedConnection, TunnelGroups};
+use super::groups::{strip_host_port, SharedConnection, TunnelGroups};
 use super::metrics::{self, Metrics};
-use crate::{cert, common::proto, quic};
+use crate::{cert, common::proto, errors::GenericError, quic};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -51,12 +51,7 @@ pub async fn reverse_remote(
 
     let metrics = Metrics::new();
     if let Some(mgmt) = config.management_address {
-        let m = metrics.clone();
-        tokio::spawn(async move {
-            if let Err(e) = metrics::serve_management(mgmt, m).await {
-                log::error!("Management server error: {e}");
-            }
-        });
+        metrics::serve_management(mgmt, metrics.clone()).await?;
     }
 
     let shutdown_rx = spawn_shutdown_watcher();
@@ -142,7 +137,7 @@ async fn negotiate_connect_auth(
     proto::send_command(stream, &proto::ProtoCommand::AuthRequired).await?;
     let cmd = proto::recv_command(stream)
         .await?
-        .ok_or("client closed during password challenge")?;
+        .ok_or_else(|| GenericError("client closed during password challenge".into()))?;
     match cmd {
         proto::ProtoCommand::Auth(provided) if proto::passwords_equal(expected, &provided) => {
             proto::send_command(stream, &proto::ProtoCommand::AuthOk).await?;
@@ -155,7 +150,7 @@ async fn negotiate_connect_auth(
                 &proto::ProtoCommand::AuthErr("invalid password".into()),
             )
             .await;
-            Err("invalid connect password".into())
+            Err(Box::new(GenericError("invalid connect password".into())))
         }
         proto::ProtoCommand::Register { .. } => {
             let _ = proto::send_command(
@@ -163,7 +158,7 @@ async fn negotiate_connect_auth(
                 &proto::ProtoCommand::AuthErr("password required before REGISTER".into()),
             )
             .await;
-            Err("password required".into())
+            Err(Box::new(GenericError("password required".into())))
         }
         _ => {
             let _ = proto::send_command(
@@ -171,7 +166,7 @@ async fn negotiate_connect_auth(
                 &proto::ProtoCommand::AuthErr("expected AUTH".into()),
             )
             .await;
-            Err("expected AUTH response".into())
+            Err(Box::new(GenericError("expected AUTH response".into())))
         }
     }
 }
@@ -225,7 +220,7 @@ async fn handle_group_registration(
                 &proto::ProtoCommand::RegisterErr("expected REGISTER".into()),
             )
             .await;
-            return Err("expected REGISTER".into());
+            return Err(Box::new(GenericError("expected REGISTER".into())));
         }
     };
 
@@ -241,7 +236,7 @@ async fn handle_group_registration(
             &proto::ProtoCommand::RegisterErr(e.clone()),
         )
         .await;
-        return Err(e.into());
+        return Err(Box::new(GenericError(e)));
     }
 
     proto::send_command(&mut reg_stream, &proto::ProtoCommand::Registered).await?;
@@ -249,7 +244,7 @@ async fn handle_group_registration(
     let shared: SharedConnection = Arc::new(Mutex::new(quic_conn));
     if let Err(e) = groups.register(&group, shared.clone()).await {
         metrics.registration(&group, "error");
-        return Err(e.into());
+        return Err(Box::new(GenericError(e)));
     }
     metrics.registration(&group, "ok");
     metrics.client_registered(&group);
@@ -344,7 +339,7 @@ async fn proxy_request(
         })
         .unwrap_or_default();
 
-    let host_key = strip_port(&host_header);
+    let host_key = strip_host_port(&host_header).to_string();
 
     let Some(group) = groups.resolve_group(&host_key) else {
         log::debug!(target: "sirang::proxy", "unknown host host={host_key}");
@@ -379,16 +374,19 @@ async fn proxy_request(
 
     // Strip hop-by-hop headers before framing onto the tunnel.
     strip_hop_by_hop(&mut parts.headers);
-    parts.headers.insert(
-        VIA,
-        HeaderValue::from_static("1.1 sirang"),
-    );
-    // Ensure Content-Length matches framed body.
+    parts
+        .headers
+        .append(VIA, HeaderValue::from_static("1.1 sirang"));
+    // Ensure Content-Length matches framed body when present.
     parts.headers.remove(hyper::header::TRANSFER_ENCODING);
-    parts.headers.insert(
-        hyper::header::CONTENT_LENGTH,
-        HeaderValue::from_str(&body_bytes.len().to_string()).unwrap(),
-    );
+    if !body_bytes.is_empty() {
+        parts.headers.insert(
+            hyper::header::CONTENT_LENGTH,
+            HeaderValue::from_str(&body_bytes.len().to_string()).unwrap(),
+        );
+    } else {
+        parts.headers.remove(hyper::header::CONTENT_LENGTH);
+    }
 
     let outbound = Request::from_parts(parts, Full::new(body_bytes));
 
@@ -458,13 +456,21 @@ async fn proxy_request(
 
     strip_hop_by_hop(&mut res_parts.headers);
     res_parts.headers.remove(hyper::header::TRANSFER_ENCODING);
-    res_parts.headers.insert(
-        hyper::header::CONTENT_LENGTH,
-        HeaderValue::from_str(&res_bytes.len().to_string()).unwrap(),
-    );
-    if let Ok(v) = HeaderValue::from_str("1.1 sirang") {
-        res_parts.headers.append(VIA, v);
+    let body_forbidden = status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+        || method == hyper::Method::HEAD;
+    if !body_forbidden {
+        res_parts.headers.insert(
+            hyper::header::CONTENT_LENGTH,
+            HeaderValue::from_str(&res_bytes.len().to_string()).unwrap(),
+        );
+    } else {
+        res_parts.headers.remove(hyper::header::CONTENT_LENGTH);
     }
+    res_parts
+        .headers
+        .append(VIA, HeaderValue::from_static("1.1 sirang"));
 
     let elapsed = start.elapsed();
     metrics.proxy_request(&host_key, &group, status.as_u16(), elapsed);
@@ -520,15 +526,6 @@ fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
     }
 }
 
-fn strip_port(host: &str) -> String {
-    if let Some((h, p)) = host.rsplit_once(':') {
-        if p.chars().all(|c| c.is_ascii_digit()) && !h.is_empty() && !host.starts_with('[') {
-            return h.to_string();
-        }
-    }
-    host.to_string()
-}
-
 // ---------------------------------------------------------------------------
 // Legacy mode: one TCP port per local client (original sirang behaviour)
 // ---------------------------------------------------------------------------
@@ -538,22 +535,33 @@ async fn run_legacy_tcp_mode(
     metrics: Metrics,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    let mut quic_srv = setup_quic_server(&config).await?;
+    let preferred_tcp_addr = config.tcp_reverse_address.ok_or_else(|| {
+        Box::new(GenericError(
+            "TCP reverse listen address is required in legacy mode".to_string(),
+        )) as Box<dyn Error + Send + Sync + 'static>
+    })?;
 
-    handle_connections(&mut quic_srv, config, &mut shutdown_rx, metrics).await
+    let mut quic_srv = setup_quic_server(&config, preferred_tcp_addr).await?;
+
+    handle_connections(
+        &mut quic_srv,
+        config,
+        preferred_tcp_addr,
+        &mut shutdown_rx,
+        metrics,
+    )
+    .await
 }
 
 async fn setup_quic_server(
     config: &RemoteConfig,
+    preferred_tcp_addr: SocketAddr,
 ) -> Result<s2n_quic::Server, Box<dyn Error + Send + Sync + 'static>> {
     let quic_srv =
         quic::new_quic_server(config.quic_address, &config.tls_cert, &config.tls_key).await?;
 
-    log::info!("Quic Server started on: {}", config.quic_address);
-    log::info!(
-        "Preferred Tcp listen address: {}",
-        config.tcp_reverse_address.unwrap()
-    );
+    log::info!("QUIC server started on: {}", config.quic_address);
+    log::info!("Preferred TCP listen address: {preferred_tcp_addr}");
 
     Ok(quic_srv)
 }
@@ -561,6 +569,7 @@ async fn setup_quic_server(
 async fn handle_connections(
     quic_srv: &mut s2n_quic::Server,
     config: RemoteConfig,
+    preferred_tcp_addr: SocketAddr,
     shutdown_rx: &mut watch::Receiver<bool>,
     metrics: Metrics,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
@@ -580,7 +589,9 @@ async fn handle_connections(
         let cfg = config.clone();
         let client_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_client_connection(quic_conn, cfg, client_shutdown).await {
+            if let Err(e) =
+                handle_client_connection(quic_conn, cfg, preferred_tcp_addr, client_shutdown).await
+            {
                 log::warn!("Client session ended with error: {e}");
             }
         });
@@ -590,6 +601,7 @@ async fn handle_connections(
 async fn handle_client_connection(
     mut quic_conn: s2n_quic::Connection,
     config: RemoteConfig,
+    preferred_tcp_addr: SocketAddr,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     if let Ok(client_address) = quic_conn.remote_addr() {
@@ -602,7 +614,7 @@ async fn handle_client_connection(
 
     negotiate_connect_auth(&mut command_stream, config.connect_password.as_deref()).await?;
 
-    let (tcp_listener, bound_addr) = setup_tcp_listener(&config).await?;
+    let (tcp_listener, bound_addr) = setup_tcp_listener(preferred_tcp_addr).await?;
     send_connection_handshake(&mut command_stream, bound_addr).await?;
 
     let (close_tcpwait_sender, mut close_tcpwait_receiver) = mpsc::channel::<()>(1);
@@ -625,29 +637,28 @@ async fn handle_client_connection(
 }
 
 async fn setup_tcp_listener(
-    config: &RemoteConfig,
+    preferred: SocketAddr,
 ) -> Result<(TcpListener, SocketAddr), Box<dyn Error + Send + Sync + 'static>> {
-    let preferred = config.tcp_reverse_address.unwrap();
     match TcpListener::bind(preferred).await {
         Ok(listener) => {
             let addr = listener.local_addr()?;
-            log::info!("Tcp server for client listening on: {addr}");
+            log::info!("TCP server for client listening on: {addr}");
             Ok((listener, addr))
         }
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
             let fallback = SocketAddr::new(preferred.ip(), 0);
             let listener = TcpListener::bind(fallback).await.map_err(|e2| {
-                log::warn!("Tcp Listener could not be created on fallback port: {e2}");
+                log::warn!("TCP listener could not be created on fallback port: {e2}");
                 Box::new(e2) as Box<dyn Error + Send + Sync + 'static>
             })?;
             let addr = listener.local_addr()?;
             log::info!(
-                "Preferred address {preferred} in use; Tcp server for client listening on: {addr}"
+                "Preferred address {preferred} in use; TCP server for client listening on: {addr}"
             );
             Ok((listener, addr))
         }
         Err(e) => {
-            log::warn!("Tcp Listener could not be created: {e}");
+            log::warn!("TCP listener could not be created: {e}");
             Err(Box::new(e))
         }
     }
@@ -694,7 +705,7 @@ async fn spawn_stream_handler(
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     let quic_data_stream = quic_conn.open_bidirectional_stream().await.map_err(|e| {
         log::warn!(
-            "Unable to create bidirectional quic stream with local reverse tunnel instance: {e}"
+            "Unable to create bidirectional QUIC stream with local reverse tunnel instance: {e}"
         );
         Box::new(e) as Box<dyn Error + Send + Sync + 'static>
     })?;

@@ -1,9 +1,8 @@
 use super::config::LocalConfig;
+use super::{ensure_tls_cert, setup_quic_connection};
 use crate::{
-    cert,
     common::proto::{self, ProtoCommand},
     errors::GenericError,
-    quic,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -29,7 +28,8 @@ pub async fn reverse_local(
 
     let group_mode = config.tunnel_group.is_some();
 
-    let (command_stream, http_mode) = if group_mode {
+    let print_requests = config.http_mode;
+    let (command_stream, use_http) = if group_mode {
         let stream = register_with_group(&mut quic_client, &config).await?;
         log::info!(
             "Registered on tunnel group {:?} at {} ({}); proxying HTTP to {}",
@@ -38,6 +38,9 @@ pub async fn reverse_local(
             config.remote_quic_server_addr,
             config.local_tcp_server_addr
         );
+        if print_requests {
+            log::info!("HTTP request printing enabled");
+        }
         // Always HTTP-proxy in group mode (reverst parity).
         (stream, true)
     } else {
@@ -49,10 +52,10 @@ pub async fn reverse_local(
             remote_tcp_address,
             config.remote_host
         );
-        if config.http_mode {
+        if print_requests {
             log::info!("HTTP mode enabled: requests over the tunnel are parsed and printed here");
         }
-        (command_stream, config.http_mode)
+        (command_stream, print_requests)
     };
 
     let (close_channel_sender, mut close_channel_receiver) = channel::<()>(1);
@@ -71,7 +74,8 @@ pub async fn reverse_local(
             server_created_quic_bd_stream,
             config.local_tcp_server_addr,
             config.buffer_size,
-            http_mode,
+            use_http,
+            print_requests,
         );
     }
 
@@ -165,45 +169,6 @@ async fn complete_connect_auth(
     }
 }
 
-async fn ensure_tls_cert(
-    config: &mut LocalConfig,
-) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    if !config.tls_cert.is_empty() {
-        return Ok(());
-    }
-
-    let cache_path = config.cert_cache_path.clone().unwrap_or_else(|| {
-        cert::cert_cache_path(&config.remote_host, config.remote_quic_server_addr.port())
-    });
-
-    config.tls_cert = cert::load_or_fetch_cert(
-        &config.remote_host,
-        config.remote_quic_server_addr,
-        &cache_path,
-    )
-    .await?;
-
-    Ok(())
-}
-
-async fn setup_quic_connection(
-    config: &LocalConfig,
-) -> Result<s2n_quic::connection::Connection, Box<dyn Error + Send + Sync + 'static>> {
-    let mut quic_client = quic::new_quic_connection(
-        config.remote_quic_server_addr,
-        &config.tls_cert,
-        &config.remote_host,
-    )
-    .await?;
-    quic_client.keep_alive(true)?;
-    log::debug!(
-        "Connected to remote quic server {} ({})",
-        config.remote_host,
-        config.remote_quic_server_addr
-    );
-    Ok(quic_client)
-}
-
 async fn perform_handshake(
     command_stream: &mut BidirectionalStream,
     connect_password: Option<&str>,
@@ -231,11 +196,12 @@ fn spawn_tunnel_handler(
     quic_stream: BidirectionalStream,
     tcp_addr: SocketAddr,
     buffer_size: usize,
-    http_mode: bool,
+    use_http: bool,
+    print_requests: bool,
 ) {
     tokio::spawn(async move {
-        if http_mode {
-            if let Err(e) = handle_http_tunnel(quic_stream, tcp_addr).await {
+        if use_http {
+            if let Err(e) = handle_http_tunnel(quic_stream, tcp_addr, print_requests).await {
                 log::debug!("HTTP tunnel stream error: {e}");
             }
         } else if let Err(e) = handle_single_tunnel(quic_stream, tcp_addr, buffer_size).await {
@@ -262,20 +228,23 @@ async fn handle_single_tunnel(
     Ok(())
 }
 
-/// HTTP mode / group mode: hyper parses requests on the QUIC stream, prints them,
-/// and proxies to the local TCP target.
+/// HTTP mode / group mode: hyper parses requests on the QUIC stream,
+/// optionally prints them when `-H/--http` is set, and proxies to the local TCP target.
 async fn handle_http_tunnel(
     quic_stream: BidirectionalStream,
     local_tcp_addr: SocketAddr,
+    print_requests: bool,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     let io = TokioIo::new(quic_stream);
 
     let service = service_fn(move |req: Request<Incoming>| {
         let local_tcp_addr = local_tcp_addr;
-        async move { proxy_and_display(req, local_tcp_addr).await }
+        async move { proxy_http(req, local_tcp_addr, print_requests).await }
     });
 
     if let Err(e) = server_http1::Builder::new()
+        .preserve_header_case(true)
+        .title_case_headers(false)
         .serve_connection(io, service)
         .await
     {
@@ -285,10 +254,13 @@ async fn handle_http_tunnel(
     Ok(())
 }
 
-async fn proxy_and_display(
+async fn proxy_http(
     req: Request<Incoming>,
     local_tcp_addr: SocketAddr,
+    print_requests: bool,
 ) -> Result<Response<Full<Bytes>>, std::io::Error> {
+    let method = req.method().clone();
+    let uri = req.uri().clone();
     let (parts, body) = req.into_parts();
     let body_bytes = body
         .collect()
@@ -296,7 +268,9 @@ async fn proxy_and_display(
         .map_err(|e| std::io::Error::other(format!("Failed to read request body: {e}")))?
         .to_bytes();
 
-    display_http_request(&parts, &body_bytes);
+    if print_requests {
+        display_http_request(&parts, &body_bytes);
+    }
 
     let outbound = Request::from_parts(parts, Full::new(body_bytes));
     let response = send_to_local(outbound, local_tcp_addr)
@@ -311,7 +285,9 @@ async fn proxy_and_display(
         .to_bytes();
 
     log::info!(
-        "HTTP response: {} ({} bytes)",
+        "HTTP {} {} -> {} ({} bytes)",
+        method,
+        uri,
         res_parts.status,
         res_bytes.len()
     );
@@ -347,7 +323,9 @@ async fn send_to_local(
         .map_err(|e| format!("Unable to connect to local address {local_tcp_addr}: {e}"))?;
     let io = TokioIo::new(stream);
 
-    let (mut sender, conn) = client_http1::handshake(io)
+    let (mut sender, conn) = client_http1::Builder::new()
+        .preserve_header_case(true)
+        .handshake(io)
         .await
         .map_err(|e| format!("HTTP handshake with local failed: {e}"))?;
 
