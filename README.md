@@ -85,15 +85,20 @@ groups:
       #   token: "some-token"
 ```
 
+Each group's own name is also automatically routable as a `Host` even if not repeated in `hosts`. When using `--http` without `--groups`, the default group binds `localhost`, `127.0.0.1`, and the `--group` name (deduplicated).
+
 | Remote flags | Description |
 |--------------|-------------|
+| `--key` / `-k` | Path to the TLS private key (required) |
+| `--cert` / `-c` | Path to the TLS certificate (required) |
+| `--quic` / `-q` | QUIC tunnel listen address (default `0.0.0.0:4433`) |
+| `--tcp` / `-t` | Preferred per-client TCP listen address in legacy mode (default `0.0.0.0:5000`) |
 | `--http` / `-H` | Shared HTTP listen address (enables group mode) |
-| `--groups` / `-g` | Path to groups YAML |
-| `--group` | Default group name if not using YAML (default `localhost`) |
-| `--user` / `--password` | Basic auth for the default group |
-| `--token` | Bearer auth for the default group |
-| `--quic` / `-q` | QUIC tunnel address (default `0.0.0.0:4433`) |
-| `--management` / `-m` | Management HTTP address (`GET /metrics`, `GET /healthz`) |
+| `--groups` / `-g` | Path to groups YAML (requires `--http`; conflicts with `--group`/`--user`/`--password`/`--token`) |
+| `--group` | Default group name when not using `--groups` (requires `--http`; default `localhost`) |
+| `--user` / `--password` | Basic auth for the default group (requires both flags and `--http`) |
+| `--token` | Bearer auth for the default group (requires `--http`) |
+| `--management` / `-m` | Management HTTP address (`GET /metrics`, `GET /healthz`, `GET /health`) |
 | `--connect-password` | Optional password; remote challenges locals with `AUTH_REQUIRED` on connect |
 
 #### Connect password (optional)
@@ -111,8 +116,10 @@ sirang reverse local -r host:4433 -l 127.0.0.1:3000 --connect-password s3cret
 sirang reverse local -r host:4433 -l 127.0.0.1:3000 --group localhost --connect-password s3cret
 ```
 
-Flow: remote sends `AUTH_REQUIRED` → local replies `AUTH <password>` → remote sends `AUTH_OK`
-(or `AUTH_ERR`) → normal `CONNECTED` / `REGISTER` handshake continues.
+Flow (length-prefixed control frames):
+
+- When configured: remote sends `AUTH_REQUIRED` → local replies `AUTH <password>` → remote sends `AUTH_OK` (or `AUTH_ERR <reason>`) → `CONNECTED <addr>` / `REGISTER` handshake continues.
+- When not configured: remote sends `AUTH_OK` → `CONNECTED <addr>` / `REGISTER` handshake continues immediately (locals passing an unused `--connect-password` do not deadlock).
 
 This is separate from group **basic/bearer** registration auth (`--user` / `--password` / `--token`).
 
@@ -120,45 +127,46 @@ This is separate from group **basic/bearer** registration auth (`--user` / `--pa
 
 In group HTTP mode the remote uses **hyper HTTP/1 framing** on both edges:
 
-- Public listener: preserve header case, collect bodies, set definitive `Content-Length`
+- Public & tunnel edges preserve header case, collect bodies, and set definitive `Content-Length` where allowed by RFC 9110
 - Tunnel side: HTTP/1 client handshake over each QUIC stream (not raw byte copy)
-- Hop-by-hop headers stripped; `Via: 1.1 sirang` added on requests and responses
+- Hop-by-hop headers stripped; `Via: 1.1 sirang` appended on requests and responses
 - Structured proxy logs: method, URI, host, group, status, bytes, latency
 
-With `--management 127.0.0.1:9090` the remote exposes Prometheus text metrics:
+With `--management 127.0.0.1:9090` the remote exposes Prometheus text metrics and health checks:
 
 ```bash
 curl http://127.0.0.1:9090/metrics
 curl http://127.0.0.1:9090/healthz
+curl http://127.0.0.1:9090/health
 ```
 
-Metrics include registrations, active clients, proxy request counts by host/group/status, latency sums, QUIC accepts, and framing/proxy errors.
+Metrics include registrations, active clients, proxy request counts by host/group/status, in-flight requests (`sirang_proxy_requests_inflight`), latency summaries in seconds (`sirang_proxy_request_duration_seconds`), QUIC accepts, and framing/proxy errors.
 
 | Local flags | Description |
 |-------------|-------------|
+| `--remote` / `-r` | Remote sirang instance as `host:port` (required; DNS names supported) |
+| `--local` / `-l` | Local TCP/HTTP address to tunnel (default `127.0.0.1:8080`) |
 | `--group` | Tunnel group to join (enables registration + HTTP proxy to `--local`) |
-| `--user` / `--password` | Basic auth for registration |
-| `--token` | Bearer token for registration |
-| `--http` / `-H` | Legacy per-stream HTTP parse/print (when not using `--group`) |
+| `--user` / `--password` | Basic auth for registration (requires both flags and `--group`; conflicts with `--token`) |
+| `--token` | Bearer token for registration (requires `--group`; conflicts with `--user`/`--password`) |
+| `--http` / `-H` | Parse HTTP on streams and print requests to stdout (legacy HTTP mode, or verbose request printing in group mode) |
+| `--connect-password` | Password to send when remote challenges on connect |
 
 TLS certificates for locals are still **auto-downloaded** from the remote (QUIC port + 1) and cached under `~/.sirang/certs/`.
 
 ## Tunnel options
 
-Both `forward` and `reverse` accept these flags. They must be placed **between the tunnel type and the side** (i.e. right after `forward` or `reverse`, before `remote` or `local`):
+Both `forward` and `reverse` accept these **global** flags anywhere on the command line (before or after subcommands):
 
 | Flag | Description |
 |------|-------------|
 | `--debug` / `-d` | Enable debug/trace logging |
-| `--buffersize` / `-b` | Copy buffer size in bytes (default 32 KiB) |
+| `--buffersize` / `-b` | Copy buffer size in bytes for raw TCP tunnels (must be > 0; default 32 KiB; ignored in HTTP mode) |
 
 ```bash
-# Correct: flag between the tunnel type and the side
 sirang forward --debug local -r tunnel.example.com:4433
-sirang reverse -b 65536 remote -k key.pem -c cert.pem
-
-# Wrong: trailing flags are rejected
 sirang forward local -r tunnel.example.com:4433 --debug
+sirang reverse -b 65536 remote -k key.pem -c cert.pem
 ```
 
 ## Feature comparison with reverst (local parity)

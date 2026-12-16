@@ -1,13 +1,33 @@
-use crate::{common::TunnelType, errors, local, quic, remote};
 use crate::remote::groups::{AuthConfig, BasicAuth, BearerAuth, TunnelGroups};
+use crate::{common::TunnelType, errors, local, quic, remote};
 use base64::Engine;
 use std::{net::SocketAddr, path::PathBuf, process::exit};
 
-use clap::{arg, command, value_parser, ArgAction, ArgMatches, Command};
+use clap::{arg, command, value_parser, Arg, ArgAction, ArgMatches, Command};
 
-pub async fn execute() {
-    let matches = command!()
+fn parse_positive_usize(s: &str) -> Result<usize, String> {
+    let v: usize = s.parse().map_err(|_| format!("invalid integer: {s}"))?;
+    if v == 0 {
+        return Err("buffer size must be greater than 0".to_string());
+    }
+    Ok(v)
+}
+
+pub fn build_cli() -> Command {
+    command!()
         .about("A forward and reverse TCP tunnel over QUIC (reverst-style HTTP reverse tunnels supported)")
+        .arg(
+            arg!(-d --debug "Enable debug logging")
+                .required(false)
+                .global(true)
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            arg!(-b --buffersize <SIZE> "Copy buffer size in bytes")
+                .required(false)
+                .global(true)
+                .value_parser(parse_positive_usize),
+        )
         .subcommand(
             Command::new("forward")
                 .arg_required_else_help(true)
@@ -50,16 +70,6 @@ pub async fn execute() {
                                 .default_value("127.0.0.1:8080")
                                 .value_parser(value_parser!(SocketAddr)),
                         ),
-                )
-                .arg(
-                    arg!(-d --debug "Enable debug logging")
-                        .required(false)
-                        .action(ArgAction::SetTrue),
-                )
-                .arg(
-                    arg!(-b --buffersize [SIZE] "Buffer size in bytes")
-                        .required(false)
-                        .value_parser(value_parser!(usize)),
                 ),
         )
         .subcommand(
@@ -99,22 +109,39 @@ pub async fn execute() {
                         .arg(
                             arg!(-g --groups <PATH> "Tunnel groups YAML file (reverst-compatible)")
                                 .required(false)
+                                .requires("http")
+                                .conflicts_with_all(["group", "user", "password", "token"])
                                 .value_parser(value_parser!(PathBuf)),
                         )
                         .arg(
-                            arg!(--group <NAME> "Default tunnel group name when not using --groups")
+                            arg!(--group <NAME> "Default tunnel group name when not using --groups (default: localhost)")
                                 .required(false)
-                                .default_value("localhost"),
+                                .requires("http"),
                         )
-                        .arg(arg!(--user <USER> "Basic auth username for the default group").required(false))
-                        .arg(arg!(--password <PASS> "Basic auth password for the default group").required(false))
-                        .arg(arg!(--token <TOKEN> "Bearer token for the default group").required(false))
                         .arg(
-                            arg!(--connect-password <PASS> "Require this password from locals on connect (AUTH challenge)")
+                            arg!(--user <USER> "Basic auth username for the default group")
+                                .required(false)
+                                .requires_all(["password", "http"]),
+                        )
+                        .arg(
+                            arg!(--password <PASS> "Basic auth password for the default group")
+                                .required(false)
+                                .requires_all(["user", "http"]),
+                        )
+                        .arg(
+                            arg!(--token <TOKEN> "Bearer token for the default group")
+                                .required(false)
+                                .requires("http"),
+                        )
+                        .arg(
+                            Arg::new("connect-password")
+                                .long("connect-password")
+                                .value_name("PASS")
+                                .help("Require this password from locals on connect (AUTH challenge)")
                                 .required(false),
                         )
                         .arg(
-                            arg!(-m --management <ADDRESS> "Management HTTP address for /metrics and /healthz")
+                            arg!(-m --management <ADDRESS> "Management HTTP address for /metrics, /healthz, and /health")
                                 .required(false)
                                 .value_parser(value_parser!(SocketAddr)),
                         ),
@@ -128,11 +155,12 @@ pub async fn execute() {
                         )
                         .arg(
                             arg!(-l --local <ADDRESS> "Local TCP/HTTP address to tunnel")
-                                .required(true)
+                                .required(false)
+                                .default_value("127.0.0.1:8080")
                                 .value_parser(value_parser!(SocketAddr)),
                         )
                         .arg(
-                            arg!(-H --http "Legacy mode: parse HTTP on streams and print requests")
+                            arg!(-H --http "Parse HTTP on streams and print requests")
                                 .required(false)
                                 .action(ArgAction::SetTrue),
                         )
@@ -140,27 +168,38 @@ pub async fn execute() {
                             arg!(--group <NAME> "Register into this tunnel group (enables reverst-style HTTP proxy)")
                                 .required(false),
                         )
-                        .arg(arg!(--user <USER> "Basic auth username for registration").required(false))
-                        .arg(arg!(--password <PASS> "Basic auth password for registration").required(false))
-                        .arg(arg!(--token <TOKEN> "Bearer token for registration").required(false))
                         .arg(
-                            arg!(--connect-password <PASS> "Password to send when remote challenges on connect")
+                            arg!(--user <USER> "Basic auth username for registration")
+                                .required(false)
+                                .requires_all(["password", "group"])
+                                .conflicts_with("token"),
+                        )
+                        .arg(
+                            arg!(--password <PASS> "Basic auth password for registration")
+                                .required(false)
+                                .requires_all(["user", "group"])
+                                .conflicts_with("token"),
+                        )
+                        .arg(
+                            arg!(--token <TOKEN> "Bearer token for registration")
+                                .required(false)
+                                .requires("group")
+                                .conflicts_with_all(["user", "password"]),
+                        )
+                        .arg(
+                            Arg::new("connect-password")
+                                .long("connect-password")
+                                .value_name("PASS")
+                                .help("Password to send when remote challenges on connect")
                                 .required(false),
                         ),
-                )
-                .arg(
-                    arg!(-d --debug "Enable debug logging")
-                        .required(false)
-                        .action(ArgAction::SetTrue),
-                )
-                .arg(
-                    arg!(-b --buffersize [SIZE] "Buffer size in bytes")
-                        .required(false)
-                        .value_parser(value_parser!(usize)),
                 ),
         )
         .arg_required_else_help(true)
-        .get_matches();
+}
+
+pub async fn execute() {
+    let matches = build_cli().get_matches();
 
     if let Err(e) = handle_matches(matches).await {
         log::error!("Error occurred: {e}");
@@ -171,6 +210,9 @@ pub async fn execute() {
 async fn handle_matches(
     arg_matches: ArgMatches,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
+    let debug = arg_matches.get_flag("debug");
+    let buffersize = arg_matches.get_one::<usize>("buffersize").copied();
+
     let mut tunnel_type = TunnelType::Forward;
 
     let cmd_matches = match arg_matches.subcommand_matches("forward") {
@@ -188,7 +230,7 @@ async fn handle_matches(
 
     let mut log_builder = colog::default_builder();
 
-    if !cmd_matches.get_flag("debug") {
+    if !debug {
         log_builder.filter_level(log::LevelFilter::Info);
     } else {
         log_builder.filter_level(log::LevelFilter::Trace);
@@ -196,12 +238,10 @@ async fn handle_matches(
 
     log_builder.init();
 
-    let buffersize = cmd_matches.get_one::<usize>("buffersize");
-
     if let Some(remote_matches) = cmd_matches.subcommand_matches("remote") {
         let mut remote_config = remote::config::RemoteConfig::new(&tunnel_type);
 
-        if remote_config.tunnel_type == TunnelType::Reverse {
+        if tunnel_type == TunnelType::Reverse {
             if let Some(tcp_addr) = remote_matches.get_one::<SocketAddr>("tcp") {
                 remote_config.tcp_reverse_address = Some(*tcp_addr);
             }
@@ -240,15 +280,18 @@ async fn handle_matches(
                         token: token.clone(),
                     });
                 }
-                remote_config.set_default_group(
-                    name,
-                    vec![
-                        "localhost".into(),
-                        "127.0.0.1".into(),
-                        name.to_string(),
-                    ],
-                    auth,
-                );
+                let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+                if !hosts.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+                    hosts.push(name.to_string());
+                }
+                remote_config.set_default_group(name, hosts, auth);
+            }
+
+            if let Some(mgmt) = remote_matches.get_one::<SocketAddr>("management") {
+                remote_config.management_address = Some(*mgmt);
+            }
+            if let Some(pw) = remote_matches.get_one::<String>("connect-password") {
+                remote_config.connect_password = Some(pw.clone());
             }
         } else if let Some(forward_addr) = remote_matches.get_one::<SocketAddr>("forward") {
             remote_config.tcp_forward_address = Some(*forward_addr);
@@ -278,21 +321,15 @@ async fn handle_matches(
         }
 
         if let Some(buffer_size) = buffersize {
-            remote_config.buffer_size = *buffer_size;
-        }
-
-        if tunnel_type == TunnelType::Reverse {
-            if let Some(mgmt) = remote_matches.get_one::<SocketAddr>("management") {
-                remote_config.management_address = Some(*mgmt);
+            if remote_config.is_group_http_mode() {
+                log::warn!("--buffersize has no effect in HTTP group mode");
             }
-            if let Some(pw) = remote_matches.get_one::<String>("connect-password") {
-                remote_config.connect_password = Some(pw.clone());
-            }
+            remote_config.buffer_size = buffer_size;
         }
 
         remote::start_remote(remote_config).await?;
     } else if let Some(local_matches) = cmd_matches.subcommand_matches("local") {
-        let mut local_config = local::config::LocalConfig::default();
+        let mut local_config = local::config::LocalConfig::new(&tunnel_type);
 
         if let Some(local_addr) = local_matches.get_one::<SocketAddr>("local") {
             local_config.local_tcp_server_addr = *local_addr;
@@ -313,10 +350,6 @@ async fn handle_matches(
         // Certificate is fetched automatically from the remote on first connect.
         local_config.tls_cert = String::new();
 
-        if let Some(buffer_size) = buffersize {
-            local_config.buffer_size = *buffer_size;
-        }
-
         if tunnel_type == TunnelType::Reverse {
             local_config.http_mode = local_matches.get_flag("http");
             if let Some(group) = local_matches.get_one::<String>("group") {
@@ -328,7 +361,14 @@ async fn handle_matches(
             }
         }
 
-        local_config.tunnel_type = tunnel_type;
+        if let Some(buffer_size) = buffersize {
+            if tunnel_type == TunnelType::Reverse
+                && (local_config.http_mode || local_config.tunnel_group.is_some())
+            {
+                log::warn!("--buffersize has no effect in HTTP mode");
+            }
+            local_config.buffer_size = buffer_size;
+        }
 
         local::start_local(local_config).await?;
     }
@@ -348,4 +388,188 @@ fn build_authorization(matches: &ArgMatches) -> Option<String> {
         return Some(format!("Basic {cred}"));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_cli;
+
+    #[test]
+    fn cli_debug_assert() {
+        build_cli().debug_assert();
+    }
+
+    #[test]
+    fn global_flags_work_before_and_after_subcommands() {
+        let m1 = build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "forward",
+                "--debug",
+                "-b",
+                "65536",
+                "local",
+                "-r",
+                "localhost:4433",
+            ])
+            .unwrap();
+        assert!(m1.get_flag("debug"));
+        assert_eq!(m1.get_one::<usize>("buffersize").copied(), Some(65536));
+
+        let m2 = build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "forward",
+                "local",
+                "-r",
+                "localhost:4433",
+                "--debug",
+                "-b",
+                "65536",
+            ])
+            .unwrap();
+        assert!(m2.get_flag("debug"));
+        assert_eq!(m2.get_one::<usize>("buffersize").copied(), Some(65536));
+    }
+
+    #[test]
+    fn buffersize_rejects_zero() {
+        assert!(build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "forward",
+                "local",
+                "-r",
+                "localhost:4433",
+                "-b",
+                "0",
+            ])
+            .is_err());
+    }
+
+    #[test]
+    fn reverse_local_has_default_local_address() {
+        let m = build_cli()
+            .try_get_matches_from(["sirang", "reverse", "local", "-r", "localhost:4433"])
+            .unwrap();
+        let local = m
+            .subcommand_matches("reverse")
+            .unwrap()
+            .subcommand_matches("local")
+            .unwrap();
+        assert_eq!(
+            local
+                .get_one::<std::net::SocketAddr>("local")
+                .unwrap()
+                .to_string(),
+            "127.0.0.1:8080"
+        );
+    }
+
+    #[test]
+    fn reverse_remote_rejects_groups_without_http() {
+        assert!(build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "reverse",
+                "remote",
+                "-k",
+                "test_key.pem",
+                "-c",
+                "test_cert.pem",
+                "-g",
+                "examples/groups.yml",
+            ])
+            .is_err());
+    }
+
+    #[test]
+    fn reverse_remote_rejects_partial_basic_auth() {
+        assert!(build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "reverse",
+                "remote",
+                "-k",
+                "test_key.pem",
+                "-c",
+                "test_cert.pem",
+                "--http",
+                "127.0.0.1:8181",
+                "--user",
+                "alice",
+            ])
+            .is_err());
+    }
+
+    #[test]
+    fn reverse_remote_rejects_groups_with_inline_group_flags() {
+        assert!(build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "reverse",
+                "remote",
+                "-k",
+                "test_key.pem",
+                "-c",
+                "test_cert.pem",
+                "--http",
+                "127.0.0.1:8181",
+                "-g",
+                "examples/groups.yml",
+                "--group",
+                "custom",
+            ])
+            .is_err());
+    }
+
+    #[test]
+    fn reverse_local_rejects_mixed_or_orphan_auth() {
+        // --user without --password
+        assert!(build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "reverse",
+                "local",
+                "-r",
+                "localhost:4433",
+                "--group",
+                "g",
+                "--user",
+                "alice",
+            ])
+            .is_err());
+
+        // --token without --group
+        assert!(build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "reverse",
+                "local",
+                "-r",
+                "localhost:4433",
+                "--token",
+                "secret",
+            ])
+            .is_err());
+
+        // both --token and --user/--password
+        assert!(build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "reverse",
+                "local",
+                "-r",
+                "localhost:4433",
+                "--group",
+                "g",
+                "--user",
+                "alice",
+                "--password",
+                "pw",
+                "--token",
+                "secret",
+            ])
+            .is_err());
+    }
 }

@@ -3,7 +3,7 @@
 //! Clients register into a named group; the remote HTTP listener routes by
 //! Host / X-Forwarded-Host and picks a registered client via round-robin.
 
-use crate::errors::GenericError;
+use crate::common::proto;
 use base64::Engine;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -111,7 +111,7 @@ impl TunnelGroups {
     }
 
     pub fn resolve_group(&self, host: &str) -> Option<String> {
-        let host = host_only(host);
+        let host = strip_host_port(host);
         self.host_index.get(&host.to_ascii_lowercase()).cloned()
     }
 
@@ -142,7 +142,9 @@ impl TunnelGroups {
                 let (user, pass) = decoded
                     .split_once(':')
                     .ok_or_else(|| "invalid basic credentials format".to_string())?;
-                if user == basic.username && pass == basic.password {
+                if proto::passwords_equal(&basic.username, user)
+                    && proto::passwords_equal(&basic.password, pass)
+                {
                     return Ok(());
                 }
                 return Err("unauthorized".to_string());
@@ -150,7 +152,9 @@ impl TunnelGroups {
         }
 
         if let Some(bearer) = &auth.bearer {
-            if scheme.eq_ignore_ascii_case("Bearer") && payload.trim() == bearer.token {
+            if scheme.eq_ignore_ascii_case("Bearer")
+                && proto::passwords_equal(&bearer.token, payload.trim())
+            {
                 return Ok(());
             }
         }
@@ -171,15 +175,21 @@ impl TunnelGroups {
         Ok(())
     }
 
-    pub async fn unregister(&self, group: &str, conn: &SharedConnection) {
+    /// Remove a client from a group. Returns `true` if the client was present.
+    pub async fn unregister(&self, group: &str, conn: &SharedConnection) -> bool {
         let mut map = self.clients.lock().await;
         if let Some(pool) = map.get_mut(group) {
+            let before = pool.entries.len();
             pool.entries.retain(|c| !Arc::ptr_eq(c, conn));
-            log::info!(
-                "Client left group {group} ({} active)",
-                pool.entries.len()
-            );
+            if pool.entries.len() < before {
+                log::info!(
+                    "Client left group {group} ({} active)",
+                    pool.entries.len()
+                );
+                return true;
+            }
         }
+        false
     }
 
     /// Round-robin next client for a group.
@@ -194,64 +204,35 @@ impl TunnelGroups {
     }
 }
 
-fn host_only(host: &str) -> &str {
-    // strip port if present (but not IPv6 brackets for simplicity on hostnames)
-    if let Some((h, _)) = host.rsplit_once(':') {
-        if !host.starts_with('[') && h.chars().all(|c| c.is_ascii_digit() || c == '.') {
-            // might be ipv4:port
-            return h;
+/// Strip an optional numeric `:port` suffix from a Host header value.
+/// Handles `host:port`, `ipv4:port`, and `[ipv6]:port`.
+pub fn strip_host_port(host: &str) -> &str {
+    let host = host.trim();
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((bracketed_inner, port)) = rest.split_once("]:") {
+            if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+                // Return `[ipv6]` including brackets.
+                return &host[..bracketed_inner.len() + 2];
+            }
         }
-        if host.starts_with('[') {
-            return host;
-        }
-        // hostname:port
-        if !h.is_empty() && !h.contains(']') {
+        return host;
+    }
+
+    if let Some((h, port)) = host.rsplit_once(':') {
+        if !h.is_empty()
+            && !h.contains(':')
+            && !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+        {
             return h;
         }
     }
     host
 }
 
-/// Parse `REGISTER <group>[ <scheme> <payload>]` line from the registration stream.
-pub fn parse_register_line(line: &str) -> Result<(String, Option<String>), Box<dyn std::error::Error + Send + Sync + 'static>> {
-    let line = line.trim();
-    let rest = line
-        .strip_prefix("REGISTER ")
-        .ok_or_else(|| GenericError("expected REGISTER command".into()))?;
-    let mut parts = rest.splitn(3, ' ');
-    let group = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| GenericError("missing group name".into()))?
-        .to_string();
-    let scheme = parts.next();
-    let payload = parts.next();
-    let authorization = match (scheme, payload) {
-        (Some(s), Some(p)) => Some(format!("{s} {p}")),
-        (Some(_), None) => {
-            return Err(Box::new(GenericError(
-                "REGISTER auth requires scheme and payload".into(),
-            )))
-        }
-        _ => None,
-    };
-    Ok((group, authorization))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_parse_register() {
-        let (g, a) = parse_register_line("REGISTER localhost").unwrap();
-        assert_eq!(g, "localhost");
-        assert!(a.is_none());
-
-        let (g, a) = parse_register_line("REGISTER g Basic dXNlcjpwYXNz").unwrap();
-        assert_eq!(g, "g");
-        assert_eq!(a.as_deref(), Some("Basic dXNlcjpwYXNz"));
-    }
 
     #[test]
     fn test_auth_basic() {
@@ -277,14 +258,21 @@ mod tests {
     fn test_host_resolve() {
         let groups = TunnelGroups::single_group(
             "app",
-            vec!["example.test".into(), "localhost".into()],
+            vec!["example.test".into(), "localhost".into(), "[::1]".into()],
             AuthConfig::default(),
         );
         assert_eq!(groups.resolve_group("example.test").as_deref(), Some("app"));
         assert_eq!(groups.resolve_group("localhost:8181").as_deref(), Some("app"));
+        assert_eq!(groups.resolve_group("[::1]:8181").as_deref(), Some("app"));
+        assert_eq!(groups.resolve_group("[::1]").as_deref(), Some("app"));
         assert!(groups.resolve_group("unknown.example").is_none());
         // group name itself is also a host key
         assert_eq!(groups.resolve_group("app").as_deref(), Some("app"));
+
+        assert_eq!(strip_host_port("127.0.0.1:8080"), "127.0.0.1");
+        assert_eq!(strip_host_port("foo:bar"), "foo:bar");
+        assert_eq!(strip_host_port("example.com:"), "example.com:");
+        assert_eq!(strip_host_port("[::1]:4433"), "[::1]");
     }
 
     #[test]
@@ -350,13 +338,6 @@ groups:
         assert_eq!(groups.resolve_group("web.local").as_deref(), Some("web"));
         assert!(groups.authenticate("web", Some("Bearer t0ken")).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_parse_register_errors() {
-        assert!(parse_register_line("NOPE").is_err());
-        assert!(parse_register_line("REGISTER ").is_err());
-        assert!(parse_register_line("REGISTER g Basic").is_err());
     }
 
     #[tokio::test]

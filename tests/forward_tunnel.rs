@@ -38,6 +38,7 @@ async fn forward_tunnel_echo() {
     remote_cfg.tls_cert = include_str!("../test_cert.pem").into();
     remote_cfg.tls_key = include_str!("../test_key.pem").into();
     remote_cfg.quic_address = quic_addr;
+    remote_cfg.cert_address = Some("127.0.0.1:0".parse().unwrap());
     remote_cfg.tcp_forward_address = Some(backend_addr);
 
     tokio::spawn(async move {
@@ -46,8 +47,7 @@ async fn forward_tunnel_echo() {
     });
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    let mut local_cfg = LocalConfig::default();
-    local_cfg.tunnel_type = TunnelType::Forward;
+    let mut local_cfg = LocalConfig::new(&TunnelType::Forward);
     local_cfg.remote_host = "localhost".into();
     local_cfg.remote_quic_server_addr = quic_addr;
     local_cfg.tls_cert = include_str!("../test_cert.pem").into();

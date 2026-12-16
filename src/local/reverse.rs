@@ -1,9 +1,8 @@
 use super::config::LocalConfig;
+use super::{ensure_tls_cert, setup_quic_connection};
 use crate::{
-    cert,
     common::proto::{self, ProtoCommand},
     errors::GenericError,
-    quic,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -16,10 +15,7 @@ use hyper_util::rt::TokioIo;
 use s2n_quic::stream::BidirectionalStream;
 use std::error::Error;
 use std::net::SocketAddr;
-use tokio::{
-    net::TcpStream,
-    sync::mpsc::{channel, Sender},
-};
+use tokio::net::TcpStream;
 
 pub async fn reverse_local(
     mut config: LocalConfig,
@@ -29,8 +25,9 @@ pub async fn reverse_local(
 
     let group_mode = config.tunnel_group.is_some();
 
-    if group_mode {
-        register_with_group(&mut quic_client, &config).await?;
+    let print_requests = config.http_mode;
+    let (command_stream, use_http) = if group_mode {
+        let stream = register_with_group(&mut quic_client, &config).await?;
         log::info!(
             "Registered on tunnel group {:?} at {} ({}); proxying HTTP to {}",
             config.tunnel_group,
@@ -38,8 +35,11 @@ pub async fn reverse_local(
             config.remote_quic_server_addr,
             config.local_tcp_server_addr
         );
+        if print_requests {
+            log::info!("HTTP request printing enabled");
+        }
         // Always HTTP-proxy in group mode (reverst parity).
-        run_stream_loop(quic_client, config.local_tcp_server_addr, true, config.buffer_size).await
+        (stream, true)
     } else {
         let mut command_stream = quic_client.open_bidirectional_stream().await?;
         let remote_tcp_address =
@@ -49,49 +49,37 @@ pub async fn reverse_local(
             remote_tcp_address,
             config.remote_host
         );
-        if config.http_mode {
+        if print_requests {
             log::info!("HTTP mode enabled: requests over the tunnel are parsed and printed here");
         }
+        (command_stream, print_requests)
+    };
 
-        let (close_channel_sender, mut close_channel_receiver) = channel::<()>(1);
-        tokio::spawn(handle_command_stream(command_stream, close_channel_sender));
-
-        loop {
-            let server_created_quic_bd_stream = tokio::select! {
-                bd_stream = quic_client.accept_bidirectional_stream() => match bd_stream? {
-                    Some(s) => s,
-                    None => break,
-                },
-                _ = close_channel_receiver.recv() => break,
-            };
-
+    let accept_loop = async {
+        while let Some(s) = quic_client.accept_bidirectional_stream().await? {
             spawn_tunnel_handler(
-                server_created_quic_bd_stream,
+                s,
                 config.local_tcp_server_addr,
                 config.buffer_size,
-                config.http_mode,
+                use_http,
+                print_requests,
             );
         }
-        Ok(())
-    }
-}
+        Ok::<(), Box<dyn Error + Send + Sync + 'static>>(())
+    };
 
-async fn run_stream_loop(
-    mut quic_client: s2n_quic::connection::Connection,
-    local_tcp: SocketAddr,
-    http_mode: bool,
-    buffer_size: usize,
-) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    while let Some(stream) = quic_client.accept_bidirectional_stream().await? {
-        spawn_tunnel_handler(stream, local_tcp, buffer_size, http_mode);
+    tokio::select! {
+        res = accept_loop => res?,
+        _ = handle_command_stream(command_stream) => {}
     }
+
     Ok(())
 }
 
 async fn register_with_group(
     quic_client: &mut s2n_quic::connection::Connection,
     config: &LocalConfig,
-) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+) -> Result<BidirectionalStream, Box<dyn Error + Send + Sync + 'static>> {
     let group = config
         .tunnel_group
         .as_ref()
@@ -99,28 +87,16 @@ async fn register_with_group(
 
     let mut stream = quic_client.open_bidirectional_stream().await?;
 
-    // Remote may challenge for a connect password before accepting REGISTER.
-    if config.connect_password.is_some() {
-        answer_password_challenge(&mut stream, config.connect_password.as_deref()).await?;
-    }
+    complete_connect_auth(&mut stream, config.connect_password.as_deref()).await?;
 
-    let cmd = ProtoCommand::REGISTER {
+    let cmd = ProtoCommand::Register {
         group: group.clone(),
         authorization: config.authorization.clone(),
     };
-    stream.send(cmd.deserialize()).await?;
+    proto::send_command(&mut stream, &cmd).await?;
 
-    let resp = match stream.receive().await? {
-        Some(d) => d,
-        None => {
-            return Err(Box::new(GenericError(
-                "no registration response from remote".into(),
-            )))
-        }
-    };
-
-    match ProtoCommand::serialize(resp) {
-        Some(ProtoCommand::REGISTERED) => Ok(()),
+    match proto::recv_command(&mut stream).await? {
+        Some(ProtoCommand::Registered) => Ok(stream),
         Some(ProtoCommand::RegisterErr(msg)) => Err(Box::new(GenericError(format!(
             "registration rejected: {msg}"
         )))),
@@ -130,143 +106,77 @@ async fn register_with_group(
         Some(ProtoCommand::AuthErr(msg)) => Err(Box::new(GenericError(format!(
             "connect password rejected: {msg}"
         )))),
-        _ => Err(Box::new(GenericError(
-            "unexpected registration response".into(),
+        None => Err(Box::new(GenericError(
+            "no registration response from remote".into(),
         ))),
+        other => Err(Box::new(GenericError(format!(
+            "unexpected registration response: {other:?}"
+        )))),
     }
 }
 
-/// Respond to AUTH_REQUIRED from the remote with AUTH / wait for AUTH_OK.
-async fn answer_password_challenge(
+/// Complete the initial connect-password handshake with the remote.
+/// Remote always sends either `AuthOk` (no password required) or `AuthRequired`.
+async fn complete_connect_auth(
     stream: &mut BidirectionalStream,
     password: Option<&str>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    let data = stream
-        .receive()
-        .await?
-        .ok_or_else(|| GenericError("remote closed during password challenge".into()))?;
-
-    match ProtoCommand::serialize(data) {
-        Some(ProtoCommand::AuthRequired) => {}
-        Some(ProtoCommand::AuthErr(msg)) => {
-            return Err(Box::new(GenericError(format!(
-                "connect password rejected: {msg}"
-            ))));
-        }
-        other => {
-            return Err(Box::new(GenericError(format!(
-                "expected AUTH_REQUIRED from remote, got {other:?}"
-            ))));
-        }
-    }
-
-    let password = password.ok_or_else(|| {
-        GenericError("remote requires a connect password; pass --connect-password".into())
-    })?;
-
-    stream
-        .send(ProtoCommand::Auth(password.to_string()).deserialize())
-        .await?;
-
-    let resp = stream
-        .receive()
-        .await?
-        .ok_or_else(|| GenericError("no AUTH response from remote".into()))?;
-
-    match ProtoCommand::serialize(resp) {
+    match proto::recv_command(stream).await? {
         Some(ProtoCommand::AuthOk) => {
-            log::info!("Connect password accepted by remote");
+            if password.is_some() {
+                log::debug!("Remote did not require a connect password");
+            }
             Ok(())
+        }
+        Some(ProtoCommand::AuthRequired) => {
+            let password = password.ok_or_else(|| {
+                GenericError("remote requires a connect password; pass --connect-password".into())
+            })?;
+
+            proto::send_command(stream, &ProtoCommand::Auth(password.to_string())).await?;
+
+            match proto::recv_command(stream).await? {
+                Some(ProtoCommand::AuthOk) => {
+                    log::info!("Connect password accepted by remote");
+                    Ok(())
+                }
+                Some(ProtoCommand::AuthErr(msg)) => Err(Box::new(GenericError(format!(
+                    "connect password rejected: {msg}"
+                )))),
+                None => Err(Box::new(GenericError(
+                    "no AUTH response from remote".into(),
+                ))),
+                other => Err(Box::new(GenericError(format!(
+                    "unexpected response to AUTH: {other:?}"
+                )))),
+            }
         }
         Some(ProtoCommand::AuthErr(msg)) => Err(Box::new(GenericError(format!(
             "connect password rejected: {msg}"
         )))),
-        _ => Err(Box::new(GenericError(
-            "unexpected response to AUTH".into(),
+        None => Err(Box::new(GenericError(
+            "remote closed during connect handshake".into(),
         ))),
+        other => Err(Box::new(GenericError(format!(
+            "unexpected connect handshake command from remote: {other:?}"
+        )))),
     }
-}
-
-async fn ensure_tls_cert(
-    config: &mut LocalConfig,
-) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    if !config.tls_cert.is_empty() {
-        return Ok(());
-    }
-
-    let cache_path = config.cert_cache_path.clone().unwrap_or_else(|| {
-        cert::cert_cache_path(&config.remote_host, config.remote_quic_server_addr.port())
-    });
-
-    config.tls_cert = cert::load_or_fetch_cert(
-        &config.remote_host,
-        config.remote_quic_server_addr,
-        &cache_path,
-    )
-    .await?;
-
-    Ok(())
-}
-
-async fn setup_quic_connection(
-    config: &LocalConfig,
-) -> Result<s2n_quic::connection::Connection, Box<dyn Error + Send + Sync + 'static>> {
-    let mut quic_client = quic::new_quic_connection(
-        config.remote_quic_server_addr,
-        &config.tls_cert,
-        &config.remote_host,
-    )
-    .await?;
-    quic_client.keep_alive(true)?;
-    log::debug!(
-        "Connected to remote quic server {} ({})",
-        config.remote_host,
-        config.remote_quic_server_addr
-    );
-    Ok(quic_client)
 }
 
 async fn perform_handshake(
     command_stream: &mut BidirectionalStream,
     connect_password: Option<&str>,
 ) -> Result<SocketAddr, Box<dyn Error + Send + Sync + 'static>> {
-    let handshake_data = receive_handshake_data(command_stream).await?;
-    let cmd = serialize_handshake_command(handshake_data)?;
+    complete_connect_auth(command_stream, connect_password).await?;
 
-    let cmd = match cmd {
-        ProtoCommand::AuthRequired => {
-            let password = connect_password.ok_or_else(|| {
-                GenericError("remote requires a connect password; pass --connect-password".into())
-            })?;
-            command_stream
-                .send(ProtoCommand::Auth(password.to_string()).deserialize())
-                .await?;
-            let resp = receive_handshake_data(command_stream).await?;
-            match serialize_handshake_command(resp)? {
-                ProtoCommand::AuthOk => {
-                    log::info!("Connect password accepted by remote");
-                    let next = receive_handshake_data(command_stream).await?;
-                    serialize_handshake_command(next)?
-                }
-                ProtoCommand::AuthErr(msg) => {
-                    return Err(Box::new(GenericError(format!(
-                        "connect password rejected: {msg}"
-                    ))));
-                }
-                _ => {
-                    return Err(Box::new(GenericError(
-                        "unexpected response to AUTH".into(),
-                    )));
-                }
-            }
-        }
-        other => other,
-    };
+    let cmd = proto::recv_command(command_stream)
+        .await?
+        .ok_or_else(|| GenericError("Unable to receive handshake data".to_string()))?;
 
     log::debug!("Handshake complete");
 
     match cmd {
-        ProtoCommand::CONNECTED(socket_addr) => Ok(socket_addr),
+        ProtoCommand::Connected(socket_addr) => Ok(socket_addr),
         ProtoCommand::AuthErr(msg) => Err(Box::new(GenericError(format!(
             "connect password rejected: {msg}"
         )))),
@@ -276,37 +186,16 @@ async fn perform_handshake(
     }
 }
 
-async fn receive_handshake_data(
-    command_stream: &mut BidirectionalStream,
-) -> Result<Bytes, Box<dyn Error + Send + Sync + 'static>> {
-    match command_stream.receive().await {
-        Ok(Some(data)) => Ok(data),
-        Err(_) | Ok(None) => Err(Box::new(GenericError(
-            "Unable to receive handshake data".to_string(),
-        ))),
-    }
-}
-
-fn serialize_handshake_command(
-    data: Bytes,
-) -> Result<ProtoCommand, Box<dyn Error + Send + Sync + 'static>> {
-    proto::ProtoCommand::serialize(data).ok_or_else(|| {
-        let err: Box<dyn Error + Send + Sync + 'static> = Box::new(GenericError(
-            "Unable to deserialize handshake data".to_string(),
-        ));
-        err
-    })
-}
-
 fn spawn_tunnel_handler(
     quic_stream: BidirectionalStream,
     tcp_addr: SocketAddr,
     buffer_size: usize,
-    http_mode: bool,
+    use_http: bool,
+    print_requests: bool,
 ) {
     tokio::spawn(async move {
-        if http_mode {
-            if let Err(e) = handle_http_tunnel(quic_stream, tcp_addr).await {
+        if use_http {
+            if let Err(e) = handle_http_tunnel(quic_stream, tcp_addr, print_requests).await {
                 log::debug!("HTTP tunnel stream error: {e}");
             }
         } else if let Err(e) = handle_single_tunnel(quic_stream, tcp_addr, buffer_size).await {
@@ -333,20 +222,22 @@ async fn handle_single_tunnel(
     Ok(())
 }
 
-/// HTTP mode / group mode: hyper parses requests on the QUIC stream, prints them,
-/// and proxies to the local TCP target.
+/// HTTP mode / group mode: hyper parses requests on the QUIC stream,
+/// optionally prints them when `-H/--http` is set, and proxies to the local TCP target.
 async fn handle_http_tunnel(
     quic_stream: BidirectionalStream,
     local_tcp_addr: SocketAddr,
+    print_requests: bool,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     let io = TokioIo::new(quic_stream);
 
-    let service = service_fn(move |req: Request<Incoming>| {
-        let local_tcp_addr = local_tcp_addr;
-        async move { proxy_and_display(req, local_tcp_addr).await }
+    let service = service_fn(move |req: Request<Incoming>| async move {
+        proxy_http(req, local_tcp_addr, print_requests).await
     });
 
     if let Err(e) = server_http1::Builder::new()
+        .preserve_header_case(true)
+        .title_case_headers(false)
         .serve_connection(io, service)
         .await
     {
@@ -356,10 +247,13 @@ async fn handle_http_tunnel(
     Ok(())
 }
 
-async fn proxy_and_display(
+async fn proxy_http(
     req: Request<Incoming>,
     local_tcp_addr: SocketAddr,
+    print_requests: bool,
 ) -> Result<Response<Full<Bytes>>, std::io::Error> {
+    let method = req.method().clone();
+    let uri = req.uri().clone();
     let (parts, body) = req.into_parts();
     let body_bytes = body
         .collect()
@@ -367,7 +261,9 @@ async fn proxy_and_display(
         .map_err(|e| std::io::Error::other(format!("Failed to read request body: {e}")))?
         .to_bytes();
 
-    display_http_request(&parts, &body_bytes);
+    if print_requests {
+        display_http_request(&parts, &body_bytes);
+    }
 
     let outbound = Request::from_parts(parts, Full::new(body_bytes));
     let response = send_to_local(outbound, local_tcp_addr)
@@ -382,7 +278,9 @@ async fn proxy_and_display(
         .to_bytes();
 
     log::info!(
-        "HTTP response: {} ({} bytes)",
+        "HTTP {} {} -> {} ({} bytes)",
+        method,
+        uri,
         res_parts.status,
         res_bytes.len()
     );
@@ -418,7 +316,9 @@ async fn send_to_local(
         .map_err(|e| format!("Unable to connect to local address {local_tcp_addr}: {e}"))?;
     let io = TokioIo::new(stream);
 
-    let (mut sender, conn) = client_http1::handshake(io)
+    let (mut sender, conn) = client_http1::Builder::new()
+        .preserve_header_case(true)
+        .handshake(io)
         .await
         .map_err(|e| format!("HTTP handshake with local failed: {e}"))?;
 
@@ -434,34 +334,37 @@ async fn send_to_local(
         .map_err(|e| format!("Failed to send request to local: {e}"))
 }
 
-async fn handle_command_stream(
-    command_stream: BidirectionalStream,
-    close_channel_sender: Sender<()>,
-) {
+async fn handle_command_stream(command_stream: BidirectionalStream) {
     let (mut receiver, mut sender) = command_stream.split();
-
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            if let Err(e) = sender.send(ProtoCommand::CLOSED.deserialize()).await {
-                log::warn!("Could not send CLOSED to remote reverse tunnel instance: {e}");
+    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+    let mut ctrl_c_sent = false;
+    let mut recv_fut = std::pin::pin!(async {
+        while let Ok(Some(cmd)) = proto::recv_command(&mut receiver).await {
+            match cmd {
+                ProtoCommand::Closed => {
+                    log::info!("Remote tunnel instance has closed the connection");
+                    break;
+                }
+                ProtoCommand::Ack => {
+                    log::info!("Closing local instance");
+                    break;
+                }
+                _ => {}
             }
         }
     });
 
-    while let Ok(Some(cmd_data)) = receiver.receive().await {
-        if let Some(cmd) = proto::ProtoCommand::serialize(cmd_data) {
-            match cmd {
-                ProtoCommand::CLOSED => {
-                    log::info!("Remote tunnel instance has closed the connection");
-                    let _ = close_channel_sender.send(()).await;
-                    break;
+    loop {
+        tokio::select! {
+            _ = &mut recv_fut => break,
+            res = &mut ctrl_c, if !ctrl_c_sent => {
+                ctrl_c_sent = true;
+                if res.is_ok() {
+                    if let Err(e) = proto::send_command(&mut sender, &ProtoCommand::Closed).await {
+                        log::warn!("Could not send CLOSED to remote reverse tunnel instance: {e}");
+                        break;
+                    }
                 }
-                ProtoCommand::ACK => {
-                    log::info!("Closing local instance");
-                    let _ = close_channel_sender.send(()).await;
-                    break;
-                }
-                _ => {}
             }
         }
     }
