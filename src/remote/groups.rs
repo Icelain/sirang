@@ -111,7 +111,7 @@ impl TunnelGroups {
     }
 
     pub fn resolve_group(&self, host: &str) -> Option<String> {
-        let host = host_only(host);
+        let host = strip_host_port(host);
         self.host_index.get(&host.to_ascii_lowercase()).cloned()
     }
 
@@ -204,18 +204,26 @@ impl TunnelGroups {
     }
 }
 
-fn host_only(host: &str) -> &str {
-    // strip port if present (but not IPv6 brackets for simplicity on hostnames)
-    if let Some((h, _)) = host.rsplit_once(':') {
-        if !host.starts_with('[') && h.chars().all(|c| c.is_ascii_digit() || c == '.') {
-            // might be ipv4:port
-            return h;
+/// Strip an optional numeric `:port` suffix from a Host header value.
+/// Handles `host:port`, `ipv4:port`, and `[ipv6]:port`.
+pub fn strip_host_port(host: &str) -> &str {
+    let host = host.trim();
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((bracketed_inner, port)) = rest.split_once("]:") {
+            if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+                // Return `[ipv6]` including brackets.
+                return &host[..bracketed_inner.len() + 2];
+            }
         }
-        if host.starts_with('[') {
-            return host;
-        }
-        // hostname:port
-        if !h.is_empty() && !h.contains(']') {
+        return host;
+    }
+
+    if let Some((h, port)) = host.rsplit_once(':') {
+        if !h.is_empty()
+            && !h.contains(':')
+            && !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+        {
             return h;
         }
     }
@@ -250,14 +258,21 @@ mod tests {
     fn test_host_resolve() {
         let groups = TunnelGroups::single_group(
             "app",
-            vec!["example.test".into(), "localhost".into()],
+            vec!["example.test".into(), "localhost".into(), "[::1]".into()],
             AuthConfig::default(),
         );
         assert_eq!(groups.resolve_group("example.test").as_deref(), Some("app"));
         assert_eq!(groups.resolve_group("localhost:8181").as_deref(), Some("app"));
+        assert_eq!(groups.resolve_group("[::1]:8181").as_deref(), Some("app"));
+        assert_eq!(groups.resolve_group("[::1]").as_deref(), Some("app"));
         assert!(groups.resolve_group("unknown.example").is_none());
         // group name itself is also a host key
         assert_eq!(groups.resolve_group("app").as_deref(), Some("app"));
+
+        assert_eq!(strip_host_port("127.0.0.1:8080"), "127.0.0.1");
+        assert_eq!(strip_host_port("foo:bar"), "foo:bar");
+        assert_eq!(strip_host_port("example.com:"), "example.com:");
+        assert_eq!(strip_host_port("[::1]:4433"), "[::1]");
     }
 
     #[test]

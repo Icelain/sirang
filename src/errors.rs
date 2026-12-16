@@ -5,7 +5,7 @@ impl std::error::Error for GenericError {}
 
 impl std::fmt::Display for GenericError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "error: {}", self.0)
+        write!(f, "{}", self.0)
     }
 }
 
@@ -16,7 +16,7 @@ mod tests {
     #[test]
     fn test_display_and_error_trait() {
         let e = GenericError("boom".into());
-        assert_eq!(e.to_string(), "error: boom");
+        assert_eq!(e.to_string(), "boom");
         let _: &dyn std::error::Error = &e;
     }
 }
