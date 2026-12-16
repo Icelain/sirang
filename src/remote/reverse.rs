@@ -89,47 +89,50 @@ async fn run_group_http_mode(
     serve_http_proxy(http_addr, groups, metrics).await
 }
 
-/// Challenge the local client for a connect password when configured.
-async fn challenge_connect_password(
+/// Negotiate connect-password authentication on the control stream.
+/// Always sends `AuthRequired` (when configured) or `AuthOk` (when not) so
+/// clients in both legacy and group modes follow one deadlock-free handshake.
+async fn negotiate_connect_auth(
     stream: &mut BidirectionalStream,
-    expected: &str,
+    expected: Option<&str>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    stream
-        .send(proto::ProtoCommand::AuthRequired.deserialize())
-        .await?;
-    let data = stream
-        .receive()
+    let Some(expected) = expected else {
+        proto::send_command(stream, &proto::ProtoCommand::AuthOk).await?;
+        return Ok(());
+    };
+
+    proto::send_command(stream, &proto::ProtoCommand::AuthRequired).await?;
+    let cmd = proto::recv_command(stream)
         .await?
         .ok_or("client closed during password challenge")?;
-    match proto::ProtoCommand::serialize(data) {
-        Some(proto::ProtoCommand::Auth(provided))
-            if proto::passwords_equal(expected, &provided) =>
-        {
-            stream
-                .send(proto::ProtoCommand::AuthOk.deserialize())
-                .await?;
+    match cmd {
+        proto::ProtoCommand::Auth(provided) if proto::passwords_equal(expected, &provided) => {
+            proto::send_command(stream, &proto::ProtoCommand::AuthOk).await?;
             log::debug!("Connect password accepted");
             Ok(())
         }
-        Some(proto::ProtoCommand::Auth(_)) => {
-            let _ = stream
-                .send(proto::ProtoCommand::AuthErr("invalid password".into()).deserialize())
-                .await;
+        proto::ProtoCommand::Auth(_) => {
+            let _ = proto::send_command(
+                stream,
+                &proto::ProtoCommand::AuthErr("invalid password".into()),
+            )
+            .await;
             Err("invalid connect password".into())
         }
-        Some(proto::ProtoCommand::REGISTER { .. }) => {
-            let _ = stream
-                .send(
-                    proto::ProtoCommand::AuthErr("password required before REGISTER".into())
-                        .deserialize(),
-                )
-                .await;
+        proto::ProtoCommand::Register { .. } => {
+            let _ = proto::send_command(
+                stream,
+                &proto::ProtoCommand::AuthErr("password required before REGISTER".into()),
+            )
+            .await;
             Err("password required".into())
         }
         _ => {
-            let _ = stream
-                .send(proto::ProtoCommand::AuthErr("expected AUTH".into()).deserialize())
-                .await;
+            let _ = proto::send_command(
+                stream,
+                &proto::ProtoCommand::AuthErr("expected AUTH".into()),
+            )
+            .await;
             Err("expected AUTH response".into())
         }
     }
@@ -150,29 +153,39 @@ async fn handle_group_registration(
         return Ok(());
     };
 
-    if let Some(ref password) = connect_password {
-        if let Err(e) = challenge_connect_password(&mut reg_stream, password).await {
+    if let Err(e) = negotiate_connect_auth(&mut reg_stream, connect_password.as_deref()).await {
+        if connect_password.is_some() {
             metrics.registration("_", "unauthorized");
-            return Err(e);
         }
+        return Err(e);
     }
 
-    let data = match reg_stream.receive().await? {
-        Some(d) => d,
-        None => return Ok(()),
+    let cmd = match proto::recv_command(&mut reg_stream).await {
+        Ok(Some(cmd)) => cmd,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            metrics.registration("_", "error");
+            let _ = proto::send_command(
+                &mut reg_stream,
+                &proto::ProtoCommand::RegisterErr("invalid registration command".into()),
+            )
+            .await;
+            return Err(e);
+        }
     };
 
-    let cmd = proto::ProtoCommand::serialize(data).ok_or("invalid registration command")?;
     let (group, authorization) = match cmd {
-        proto::ProtoCommand::REGISTER {
+        proto::ProtoCommand::Register {
             group,
             authorization,
         } => (group, authorization),
         _ => {
             metrics.registration("_", "error");
-            let _ = reg_stream
-                .send(proto::ProtoCommand::RegisterErr("expected REGISTER".into()).deserialize())
-                .await;
+            let _ = proto::send_command(
+                &mut reg_stream,
+                &proto::ProtoCommand::RegisterErr("expected REGISTER".into()),
+            )
+            .await;
             return Err("expected REGISTER".into());
         }
     };
@@ -184,15 +197,15 @@ async fn handle_group_registration(
             "unauthorized"
         };
         metrics.registration(&group, result);
-        let _ = reg_stream
-            .send(proto::ProtoCommand::RegisterErr(e.clone()).deserialize())
-            .await;
+        let _ = proto::send_command(
+            &mut reg_stream,
+            &proto::ProtoCommand::RegisterErr(e.clone()),
+        )
+        .await;
         return Err(e.into());
     }
 
-    reg_stream
-        .send(proto::ProtoCommand::REGISTERED.deserialize())
-        .await?;
+    proto::send_command(&mut reg_stream, &proto::ProtoCommand::Registered).await?;
     drop(reg_stream);
 
     let shared: SharedConnection = Arc::new(Mutex::new(quic_conn));
@@ -538,9 +551,7 @@ async fn handle_client_connection(
         return Ok(());
     };
 
-    if let Some(ref password) = config.connect_password {
-        challenge_connect_password(&mut command_stream, password).await?;
-    }
+    negotiate_connect_auth(&mut command_stream, config.connect_password.as_deref()).await?;
 
     let (tcp_listener, bound_addr) = setup_tcp_listener(&config).await?;
     send_connection_handshake(&mut command_stream, bound_addr).await?;
@@ -597,13 +608,14 @@ async fn send_connection_handshake(
     command_stream: &mut BidirectionalStream,
     bound_addr: SocketAddr,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    let connected_msg = proto::ProtoCommand::CONNECTED(bound_addr).deserialize();
-    command_stream.send(connected_msg).await.map_err(|e| {
-        log::warn!(
-            "Error while sending connect handshake message to local reverse tunnel instance: {e}"
-        );
-        Box::new(e) as Box<dyn Error + Send + Sync + 'static>
-    })
+    proto::send_command(command_stream, &proto::ProtoCommand::Connected(bound_addr))
+        .await
+        .map_err(|e| {
+            log::warn!(
+                "Error while sending connect handshake message to local reverse tunnel instance: {e}"
+            );
+            e
+        })
 }
 
 async fn handle_tcp_connections(
@@ -704,8 +716,7 @@ fn spawn_ctrl_c_handler(
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             let mut guard = sender_arc.lock().await;
-            let _ = guard.send(proto::ProtoCommand::CLOSED.deserialize()).await;
-            let _ = guard.flush().await;
+            let _ = proto::send_command(&mut *guard, &proto::ProtoCommand::Closed).await;
             drop(guard);
 
             let _ = close_tcpwait_sender.send(CloseAction::CloseProcess).await;
@@ -719,18 +730,10 @@ async fn handle_command_receiver(
     sender_arc: Arc<Mutex<s2n_quic::stream::SendStream>>,
     close_tcpwait_sender: Sender<CloseAction>,
 ) {
-    while let Ok(Some(cmd_data)) = receiver.receive().await {
+    while let Ok(Some(cmd)) = proto::recv_command(&mut receiver).await {
         log::debug!("Received command from client");
 
-        let cmd = match proto::ProtoCommand::serialize(cmd_data) {
-            Some(cmd) => cmd,
-            None => {
-                log::warn!("Received invalid command data");
-                continue;
-            }
-        };
-
-        if let proto::ProtoCommand::CLOSED = cmd {
+        if let proto::ProtoCommand::Closed = cmd {
             log::debug!("Local tunnel instance has closed the connection");
             send_ack_and_close(sender_arc, close_tcpwait_sender.clone()).await;
             break;
@@ -747,7 +750,7 @@ async fn send_ack_and_close(
     close_tcpwait_sender: Sender<CloseAction>,
 ) {
     let mut guard = sender_arc.lock().await;
-    if let Err(e) = guard.send(proto::ProtoCommand::ACK.deserialize()).await {
+    if let Err(e) = proto::send_command(&mut *guard, &proto::ProtoCommand::Ack).await {
         log::warn!("Failed to send ACK: {e}");
     }
     drop(guard);
