@@ -81,10 +81,10 @@ mod quic_tests {
             let recv_data_option = recv_data_result.unwrap();
             assert!(recv_data_option.is_some());
 
-            let client_cmd_res = ProtoCommand::serialize(recv_data_option.unwrap());
+            let client_cmd_res = ProtoCommand::decode(recv_data_option.unwrap());
             assert!(client_cmd_res.is_some());
 
-            assert!(bdstream.send(ProtoCommand::ACK.deserialize()).await.is_ok());
+            assert!(bdstream.send(ProtoCommand::Ack.encode()).await.is_ok());
 
             conn.close(6u32.into());
         });
@@ -94,7 +94,7 @@ mod quic_tests {
         let mut bdstream = bdstream_result.unwrap();
 
         assert!(bdstream
-            .send(ProtoCommand::ACK.deserialize())
+            .send(ProtoCommand::Ack.encode())
             .await
             .is_ok());
 
