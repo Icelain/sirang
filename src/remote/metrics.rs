@@ -181,7 +181,7 @@ fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Serve Prometheus metrics and health on the management address.
+/// Start a background task serving Prometheus metrics and health on the management address.
 pub async fn serve_management(
     addr: std::net::SocketAddr,
     metrics: Metrics,
@@ -195,42 +195,59 @@ pub async fn serve_management(
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind(addr).await?;
-    log::info!("Management / metrics listening on {addr} (GET /metrics, GET /healthz)");
+    log::info!(
+        "Management / metrics listening on {addr} (GET /metrics, GET /healthz, GET /health)"
+    );
 
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let metrics = metrics.clone();
-        tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
-                let metrics = metrics.clone();
-                async move {
-                    let path = req.uri().path();
-                    let res = match (req.method(), path) {
-                        (&Method::GET, "/metrics") => {
-                            let body = metrics.render_prometheus();
-                            Response::builder()
-                                .status(StatusCode::OK)
-                                .header(hyper::header::CONTENT_TYPE, "text/plain; version=0.0.4")
-                                .body(Full::new(Bytes::from(body)))
-                                .unwrap()
-                        }
-                        (&Method::GET, "/healthz") | (&Method::GET, "/health") => Response::builder()
-                            .status(StatusCode::OK)
-                            .header(hyper::header::CONTENT_TYPE, "text/plain")
-                            .body(Full::new(Bytes::from_static(b"ok")))
-                            .unwrap(),
-                        _ => Response::builder()
-                            .status(StatusCode::NOT_FOUND)
-                            .body(Full::new(Bytes::from_static(b"not found")))
-                            .unwrap(),
-                    };
-                    Ok::<_, std::convert::Infallible>(res)
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let metrics = metrics.clone();
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let metrics = metrics.clone();
+                            async move {
+                                let path = req.uri().path();
+                                let res = match (req.method(), path) {
+                                    (&Method::GET, "/metrics") => {
+                                        let body = metrics.render_prometheus();
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(
+                                                hyper::header::CONTENT_TYPE,
+                                                "text/plain; version=0.0.4",
+                                            )
+                                            .body(Full::new(Bytes::from(body)))
+                                            .unwrap()
+                                    }
+                                    (&Method::GET, "/healthz") | (&Method::GET, "/health") => {
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(hyper::header::CONTENT_TYPE, "text/plain")
+                                            .body(Full::new(Bytes::from_static(b"ok")))
+                                            .unwrap()
+                                    }
+                                    _ => Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::from_static(b"not found")))
+                                        .unwrap(),
+                                };
+                                Ok::<_, std::convert::Infallible>(res)
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
                 }
-            });
-            let _ = http1::Builder::new().serve_connection(io, svc).await;
-        });
-    }
+                Err(e) => {
+                    log::warn!("Management server accept error: {e}");
+                }
+            }
+        }
+    });
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -281,11 +298,7 @@ mod tests {
 
         let m = Metrics::new();
         m.registration("g", "ok");
-        let m2 = m.clone();
-        tokio::spawn(async move {
-            let _ = serve_management(addr, m2).await;
-        });
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        serve_management(addr, m.clone()).await.unwrap();
 
         async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
             let mut s = TcpStream::connect(addr).await.unwrap();

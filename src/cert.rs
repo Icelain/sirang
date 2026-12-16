@@ -88,7 +88,7 @@ pub fn cert_cache_path(remote_host: &str, remote_port: u16) -> PathBuf {
 }
 
 fn dirs_path() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let mut p = PathBuf::from(home);
         p.push(".sirang");
         p
@@ -97,21 +97,34 @@ fn dirs_path() -> PathBuf {
     }
 }
 
-/// Load a cached certificate if present, otherwise fetch from the remote and cache it.
+/// Load a cached certificate if present and valid PEM, otherwise fetch from the remote and cache it.
 pub async fn load_or_fetch_cert(
     remote_host: &str,
     remote_quic_addr: SocketAddr,
     cache_path: &Path,
 ) -> Result<String, Box<dyn Error + Send + Sync + 'static>> {
     if cache_path.exists() {
-        log::info!("Using cached certificate at {}", cache_path.display());
-        return Ok(std::fs::read_to_string(cache_path)?);
+        match std::fs::read_to_string(cache_path) {
+            Ok(cached) if cached.contains("BEGIN CERTIFICATE") => {
+                log::info!("Using cached certificate at {}", cache_path.display());
+                return Ok(cached);
+            }
+            Ok(_) => {
+                log::warn!(
+                    "Cached certificate at {} is invalid PEM; re-fetching",
+                    cache_path.display()
+                );
+            }
+            Err(e) => {
+                log::warn!(
+                    "Failed to read cached certificate at {}: {e}; re-fetching",
+                    cache_path.display()
+                );
+            }
+        }
     }
 
-    let cert_addr = SocketAddr::new(
-        remote_quic_addr.ip(),
-        remote_quic_addr.port().saturating_add(CERT_PORT_OFFSET),
-    );
+    let cert_addr = cert_addr_from_quic(remote_quic_addr);
     let cert = fetch_cert(cert_addr).await?;
 
     if let Some(parent) = cache_path.parent() {
