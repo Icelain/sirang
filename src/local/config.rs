@@ -26,6 +26,15 @@ pub struct LocalConfig {
     pub connect_password: Option<String>,
 }
 
+impl LocalConfig {
+    pub fn new(tunnel_type: &TunnelType) -> Self {
+        Self {
+            tunnel_type: tunnel_type.clone(),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for LocalConfig {
     fn default() -> Self {
         Self {
@@ -57,5 +66,9 @@ mod tests {
         assert!(!c.http_mode);
         assert!(c.tunnel_group.is_none());
         assert_eq!(c.local_tcp_server_addr.port(), 8080);
+
+        let r = LocalConfig::new(&TunnelType::Reverse);
+        assert_eq!(r.tunnel_type, TunnelType::Reverse);
+        assert_eq!(r.local_tcp_server_addr.port(), 8080);
     }
 }
