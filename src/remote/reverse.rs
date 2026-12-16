@@ -56,10 +56,15 @@ pub async fn reverse_remote(
 
     let shutdown_rx = spawn_shutdown_watcher();
 
-    if config.is_group_http_mode() {
-        run_group_http_mode(config, metrics, shutdown_rx).await
-    } else {
-        run_legacy_tcp_mode(config, metrics, shutdown_rx).await
+    match (&config.http_address, &config.tunnel_groups) {
+        (Some(_), Some(_)) => run_group_http_mode(config, metrics, shutdown_rx).await,
+        (Some(_), None) => Err(Box::new(GenericError(
+            "http_address requires tunnel_groups to be configured".into(),
+        ))),
+        (None, Some(_)) => Err(Box::new(GenericError(
+            "tunnel_groups requires http_address to be configured".into(),
+        ))),
+        (None, None) => run_legacy_tcp_mode(config, metrics, shutdown_rx).await,
     }
 }
 
@@ -687,7 +692,7 @@ async fn handle_tcp_connections(
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     loop {
         let (tcp_stream, tcp_addr) = tokio::select! {
-            Ok(res) = tcp_listener.accept() => res,
+            res = tcp_listener.accept() => res?,
             _ = close_tcpwait_receiver.recv() => {
                 log::debug!("Client session closing TCP accept loop");
                 return Ok(());

@@ -231,9 +231,8 @@ async fn handle_http_tunnel(
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     let io = TokioIo::new(quic_stream);
 
-    let service = service_fn(move |req: Request<Incoming>| {
-        let local_tcp_addr = local_tcp_addr;
-        async move { proxy_http(req, local_tcp_addr, print_requests).await }
+    let service = service_fn(move |req: Request<Incoming>| async move {
+        proxy_http(req, local_tcp_addr, print_requests).await
     });
 
     if let Err(e) = server_http1::Builder::new()

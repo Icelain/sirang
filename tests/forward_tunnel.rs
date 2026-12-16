@@ -47,8 +47,7 @@ async fn forward_tunnel_echo() {
     });
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    let mut local_cfg = LocalConfig::default();
-    local_cfg.tunnel_type = TunnelType::Forward;
+    let mut local_cfg = LocalConfig::new(&TunnelType::Forward);
     local_cfg.remote_host = "localhost".into();
     local_cfg.remote_quic_server_addr = quic_addr;
     local_cfg.tls_cert = include_str!("../test_cert.pem").into();

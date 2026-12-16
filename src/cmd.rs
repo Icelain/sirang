@@ -141,7 +141,7 @@ pub fn build_cli() -> Command {
                                 .required(false),
                         )
                         .arg(
-                            arg!(-m --management <ADDRESS> "Management HTTP address for /metrics and /healthz")
+                            arg!(-m --management <ADDRESS> "Management HTTP address for /metrics, /healthz, and /health")
                                 .required(false)
                                 .value_parser(value_parser!(SocketAddr)),
                         ),
