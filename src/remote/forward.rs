@@ -33,7 +33,19 @@ async fn handle_incoming_connections(
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     // Each accepted QUIC connection is a distinct local client; handle them
     // concurrently so one remote instance serves many locals.
-    while let Some(connection) = server.accept().await {
+    loop {
+        let connection = tokio::select! {
+            res = server.accept() => match res {
+                Some(conn) => conn,
+                None => break,
+            },
+            res = tokio::signal::ctrl_c() => {
+                if res.is_ok() {
+                    log::info!("Received Ctrl-C signal, shutting down forward remote...");
+                }
+                break;
+            }
+        };
         spawn_connection_handler(connection, config.clone());
     }
     Ok(())
