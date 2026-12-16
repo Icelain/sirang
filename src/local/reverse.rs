@@ -29,8 +29,8 @@ pub async fn reverse_local(
 
     let group_mode = config.tunnel_group.is_some();
 
-    if group_mode {
-        register_with_group(&mut quic_client, &config).await?;
+    let (command_stream, http_mode) = if group_mode {
+        let stream = register_with_group(&mut quic_client, &config).await?;
         log::info!(
             "Registered on tunnel group {:?} at {} ({}); proxying HTTP to {}",
             config.tunnel_group,
@@ -39,7 +39,7 @@ pub async fn reverse_local(
             config.local_tcp_server_addr
         );
         // Always HTTP-proxy in group mode (reverst parity).
-        run_stream_loop(quic_client, config.local_tcp_server_addr, true, config.buffer_size).await
+        (stream, true)
     } else {
         let mut command_stream = quic_client.open_bidirectional_stream().await?;
         let remote_tcp_address =
@@ -52,46 +52,36 @@ pub async fn reverse_local(
         if config.http_mode {
             log::info!("HTTP mode enabled: requests over the tunnel are parsed and printed here");
         }
+        (command_stream, config.http_mode)
+    };
 
-        let (close_channel_sender, mut close_channel_receiver) = channel::<()>(1);
-        tokio::spawn(handle_command_stream(command_stream, close_channel_sender));
+    let (close_channel_sender, mut close_channel_receiver) = channel::<()>(1);
+    tokio::spawn(handle_command_stream(command_stream, close_channel_sender));
 
-        loop {
-            let server_created_quic_bd_stream = tokio::select! {
-                bd_stream = quic_client.accept_bidirectional_stream() => match bd_stream? {
-                    Some(s) => s,
-                    None => break,
-                },
-                _ = close_channel_receiver.recv() => break,
-            };
+    loop {
+        let server_created_quic_bd_stream = tokio::select! {
+            bd_stream = quic_client.accept_bidirectional_stream() => match bd_stream? {
+                Some(s) => s,
+                None => break,
+            },
+            _ = close_channel_receiver.recv() => break,
+        };
 
-            spawn_tunnel_handler(
-                server_created_quic_bd_stream,
-                config.local_tcp_server_addr,
-                config.buffer_size,
-                config.http_mode,
-            );
-        }
-        Ok(())
+        spawn_tunnel_handler(
+            server_created_quic_bd_stream,
+            config.local_tcp_server_addr,
+            config.buffer_size,
+            http_mode,
+        );
     }
-}
 
-async fn run_stream_loop(
-    mut quic_client: s2n_quic::connection::Connection,
-    local_tcp: SocketAddr,
-    http_mode: bool,
-    buffer_size: usize,
-) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    while let Some(stream) = quic_client.accept_bidirectional_stream().await? {
-        spawn_tunnel_handler(stream, local_tcp, buffer_size, http_mode);
-    }
     Ok(())
 }
 
 async fn register_with_group(
     quic_client: &mut s2n_quic::connection::Connection,
     config: &LocalConfig,
-) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+) -> Result<BidirectionalStream, Box<dyn Error + Send + Sync + 'static>> {
     let group = config
         .tunnel_group
         .as_ref()
@@ -108,7 +98,7 @@ async fn register_with_group(
     proto::send_command(&mut stream, &cmd).await?;
 
     match proto::recv_command(&mut stream).await? {
-        Some(ProtoCommand::Registered) => Ok(()),
+        Some(ProtoCommand::Registered) => Ok(stream),
         Some(ProtoCommand::RegisterErr(msg)) => Err(Box::new(GenericError(format!(
             "registration rejected: {msg}"
         )))),
@@ -391,15 +381,15 @@ async fn handle_command_stream(
         match cmd {
             ProtoCommand::Closed => {
                 log::info!("Remote tunnel instance has closed the connection");
-                let _ = close_channel_sender.send(()).await;
                 break;
             }
             ProtoCommand::Ack => {
                 log::info!("Closing local instance");
-                let _ = close_channel_sender.send(()).await;
                 break;
             }
             _ => {}
         }
     }
+
+    let _ = close_channel_sender.send(()).await;
 }

@@ -16,15 +16,32 @@ use std::{error::Error, net::SocketAddr, sync::Arc, time::Instant};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{
-        mpsc::{self, channel, Sender},
-        Mutex,
+        mpsc::{self, Sender},
+        watch, Mutex,
     },
 };
 
-#[derive(Debug)]
-enum CloseAction {
-    CloseProcess,
-    CloseStream,
+fn spawn_shutdown_watcher() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            log::info!("Received Ctrl-C signal, initiating shutdown...");
+            let _ = tx.send(true);
+        }
+    });
+    rx
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 pub async fn reverse_remote(
@@ -42,10 +59,12 @@ pub async fn reverse_remote(
         });
     }
 
+    let shutdown_rx = spawn_shutdown_watcher();
+
     if config.is_group_http_mode() {
-        run_group_http_mode(config, metrics).await
+        run_group_http_mode(config, metrics, shutdown_rx).await
     } else {
-        run_legacy_tcp_mode(config, metrics).await
+        run_legacy_tcp_mode(config, metrics, shutdown_rx).await
     }
 }
 
@@ -56,6 +75,7 @@ pub async fn reverse_remote(
 async fn run_group_http_mode(
     config: RemoteConfig,
     metrics: Metrics,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     let groups = config.tunnel_groups.clone().expect("group mode");
     let http_addr = config.http_address.expect("group mode");
@@ -70,15 +90,30 @@ async fn run_group_http_mode(
     let groups_accept = groups.clone();
     let metrics_accept = metrics.clone();
     let connect_password = config.connect_password.clone();
+    let mut accept_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {
-        while let Some(conn) = quic_srv.accept().await {
+        loop {
+            let conn = tokio::select! {
+                res = quic_srv.accept() => match res {
+                    Some(c) => c,
+                    None => break,
+                },
+                _ = wait_for_shutdown(&mut accept_shutdown) => break,
+            };
             metrics_accept.quic_accepted();
             let groups = groups_accept.clone();
             let metrics = metrics_accept.clone();
             let connect_password = connect_password.clone();
+            let client_shutdown = accept_shutdown.clone();
             tokio::spawn(async move {
-                if let Err(e) =
-                    handle_group_registration(conn, groups, metrics, connect_password).await
+                if let Err(e) = handle_group_registration(
+                    conn,
+                    groups,
+                    metrics,
+                    connect_password,
+                    client_shutdown,
+                )
+                .await
                 {
                     log::warn!("Tunnel client session ended: {e}");
                 }
@@ -86,7 +121,7 @@ async fn run_group_http_mode(
         }
     });
 
-    serve_http_proxy(http_addr, groups, metrics).await
+    serve_http_proxy(http_addr, groups, metrics, &mut shutdown_rx).await
 }
 
 /// Negotiate connect-password authentication on the control stream.
@@ -143,6 +178,7 @@ async fn handle_group_registration(
     groups: TunnelGroups,
     metrics: Metrics,
     connect_password: Option<String>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     let peer = quic_conn
         .remote_addr()
@@ -206,7 +242,6 @@ async fn handle_group_registration(
     }
 
     proto::send_command(&mut reg_stream, &proto::ProtoCommand::Registered).await?;
-    drop(reg_stream);
 
     let shared: SharedConnection = Arc::new(Mutex::new(quic_conn));
     if let Err(e) = groups.register(&group, shared.clone()).await {
@@ -217,26 +252,52 @@ async fn handle_group_registration(
     metrics.client_registered(&group);
     log::info!("Registered tunnel client from {peer} on group {group}");
 
-    // Park until process exit; connection liveness observed on proxy stream opens.
-    std::future::pending::<()>().await;
-    #[allow(unreachable_code)]
-    {
-        groups.unregister(&group, &shared).await;
-        metrics.client_unregistered(&group);
-        Ok(())
+    // Monitor the registration control stream for graceful close, disconnect,
+    // or remote shutdown so the client is cleanly unregistered.
+    loop {
+        tokio::select! {
+            res = proto::recv_command(&mut reg_stream) => match res {
+                Ok(Some(proto::ProtoCommand::Closed)) => {
+                    log::debug!("Group client {peer} closed connection");
+                    let _ = proto::send_command(&mut reg_stream, &proto::ProtoCommand::Ack).await;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    log::debug!("Group client {peer} disconnected");
+                    break;
+                }
+            },
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = proto::send_command(&mut reg_stream, &proto::ProtoCommand::Closed).await;
+                break;
+            }
+        }
     }
+
+    if groups.unregister(&group, &shared).await {
+        metrics.client_unregistered(&group);
+    }
+    Ok(())
 }
 
 async fn serve_http_proxy(
     http_addr: SocketAddr,
     groups: TunnelGroups,
     metrics: Metrics,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     let listener = TcpListener::bind(http_addr).await?;
     log::info!("HTTP proxy accepting connections on {http_addr}");
 
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = tokio::select! {
+            res = listener.accept() => res?,
+            _ = wait_for_shutdown(shutdown_rx) => {
+                log::info!("Global shutdown signal received, exiting...");
+                return Ok(());
+            }
+        };
         let groups = groups.clone();
         let metrics = metrics.clone();
         tokio::spawn(async move {
@@ -333,7 +394,11 @@ async fn proxy_request(
         match guard.open_bidirectional_stream().await {
             Ok(s) => s,
             Err(e) => {
+                drop(guard);
                 log::warn!(target: "sirang::proxy", "open stream failed group={group}: {e}");
+                if groups.unregister(&group, &client).await {
+                    metrics.client_unregistered(&group);
+                }
                 metrics.proxy_error();
                 metrics.proxy_request(&host_key, &group, 502, start.elapsed());
                 return Ok(framed_error(
@@ -468,18 +533,11 @@ fn strip_port(host: &str) -> String {
 async fn run_legacy_tcp_mode(
     config: RemoteConfig,
     metrics: Metrics,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     let mut quic_srv = setup_quic_server(&config).await?;
-    let (global_shutdown_tx, mut global_shutdown_rx) = setup_global_shutdown();
 
-    handle_connections(
-        &mut quic_srv,
-        config,
-        global_shutdown_tx,
-        &mut global_shutdown_rx,
-        metrics,
-    )
-    .await
+    handle_connections(&mut quic_srv, config, &mut shutdown_rx, metrics).await
 }
 
 async fn setup_quic_server(
@@ -497,31 +555,19 @@ async fn setup_quic_server(
     Ok(quic_srv)
 }
 
-fn setup_global_shutdown() -> (Sender<()>, mpsc::Receiver<()>) {
-    let (global_shutdown_tx, global_shutdown_rx) = channel::<()>(1);
-    let global_shutdown_tx_clone = global_shutdown_tx.clone();
-
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            log::info!("Received Ctrl-C signal, initiating shutdown...");
-            let _ = global_shutdown_tx_clone.send(()).await;
-        }
-    });
-
-    (global_shutdown_tx, global_shutdown_rx)
-}
-
 async fn handle_connections(
     quic_srv: &mut s2n_quic::Server,
     config: RemoteConfig,
-    global_shutdown_tx: Sender<()>,
-    global_shutdown_rx: &mut mpsc::Receiver<()>,
+    shutdown_rx: &mut watch::Receiver<bool>,
     metrics: Metrics,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     loop {
         let quic_conn = tokio::select! {
-            Some(qc) = quic_srv.accept() => qc,
-            _ = global_shutdown_rx.recv() => {
+            res = quic_srv.accept() => match res {
+                Some(qc) => qc,
+                None => return Ok(()),
+            },
+            _ = wait_for_shutdown(shutdown_rx) => {
                 log::info!("Global shutdown signal received, exiting...");
                 return Ok(());
             }
@@ -529,9 +575,9 @@ async fn handle_connections(
         metrics.quic_accepted();
 
         let cfg = config.clone();
-        let gtx = global_shutdown_tx.clone();
+        let client_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_client_connection(quic_conn, cfg, gtx).await {
+            if let Err(e) = handle_client_connection(quic_conn, cfg, client_shutdown).await {
                 log::warn!("Client session ended with error: {e}");
             }
         });
@@ -541,7 +587,7 @@ async fn handle_connections(
 async fn handle_client_connection(
     mut quic_conn: s2n_quic::Connection,
     config: RemoteConfig,
-    global_shutdown_tx: Sender<()>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     if let Ok(client_address) = quic_conn.remote_addr() {
         log::info!("Local client connected from {client_address}");
@@ -556,9 +602,9 @@ async fn handle_client_connection(
     let (tcp_listener, bound_addr) = setup_tcp_listener(&config).await?;
     send_connection_handshake(&mut command_stream, bound_addr).await?;
 
-    let (close_tcpwait_sender, mut close_tcpwait_receiver) = mpsc::channel::<CloseAction>(1);
+    let (close_tcpwait_sender, mut close_tcpwait_receiver) = mpsc::channel::<()>(1);
 
-    spawn_command_stream_handler(command_stream, close_tcpwait_sender, global_shutdown_tx);
+    spawn_command_stream_handler(command_stream, close_tcpwait_sender, shutdown_rx);
 
     handle_tcp_connections(
         tcp_listener,
@@ -622,18 +668,14 @@ async fn handle_tcp_connections(
     tcp_listener: TcpListener,
     quic_conn: &mut s2n_quic::Connection,
     buffer_size: usize,
-    close_tcpwait_receiver: &mut mpsc::Receiver<CloseAction>,
+    close_tcpwait_receiver: &mut mpsc::Receiver<()>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     loop {
         let (tcp_stream, tcp_addr) = tokio::select! {
             Ok(res) = tcp_listener.accept() => res,
-            Some(close_action) = close_tcpwait_receiver.recv() => {
-                match close_action {
-                    CloseAction::CloseProcess | CloseAction::CloseStream => {
-                        log::debug!("Client session closing TCP accept loop");
-                        return Ok(());
-                    }
-                }
+            _ = close_tcpwait_receiver.recv() => {
+                log::debug!("Client session closing TCP accept loop");
+                return Ok(());
             },
         };
 
@@ -681,81 +723,42 @@ async fn handle_stream_copy(
 
 fn spawn_command_stream_handler(
     command_stream: BidirectionalStream,
-    close_tcpwait_sender: Sender<CloseAction>,
-    global_shutdown_tx: Sender<()>,
+    close_tcpwait_sender: Sender<()>,
+    shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(handle_command_stream(
         command_stream,
         close_tcpwait_sender,
-        global_shutdown_tx,
+        shutdown_rx,
     ));
 }
 
 async fn handle_command_stream(
-    command_stream: BidirectionalStream,
-    close_tcpwait_sender: Sender<CloseAction>,
-    global_shutdown_tx: Sender<()>,
+    mut command_stream: BidirectionalStream,
+    close_tcpwait_sender: Sender<()>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let (receiver, sender) = command_stream.split();
-    let sender_arc = Arc::new(Mutex::new(sender));
-
-    spawn_ctrl_c_handler(
-        sender_arc.clone(),
-        close_tcpwait_sender.clone(),
-        global_shutdown_tx,
-    );
-
-    handle_command_receiver(receiver, sender_arc, close_tcpwait_sender).await;
-}
-
-fn spawn_ctrl_c_handler(
-    sender_arc: Arc<Mutex<s2n_quic::stream::SendStream>>,
-    close_tcpwait_sender: Sender<CloseAction>,
-    global_shutdown_tx: Sender<()>,
-) {
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let mut guard = sender_arc.lock().await;
-            let _ = proto::send_command(&mut *guard, &proto::ProtoCommand::Closed).await;
-            drop(guard);
-
-            let _ = close_tcpwait_sender.send(CloseAction::CloseProcess).await;
-            let _ = global_shutdown_tx.send(()).await;
-        }
-    });
-}
-
-async fn handle_command_receiver(
-    mut receiver: s2n_quic::stream::ReceiveStream,
-    sender_arc: Arc<Mutex<s2n_quic::stream::SendStream>>,
-    close_tcpwait_sender: Sender<CloseAction>,
-) {
-    while let Ok(Some(cmd)) = proto::recv_command(&mut receiver).await {
-        log::debug!("Received command from client");
-
-        if let proto::ProtoCommand::Closed = cmd {
-            log::debug!("Local tunnel instance has closed the connection");
-            send_ack_and_close(sender_arc, close_tcpwait_sender.clone()).await;
-            break;
-        } else {
-            log::debug!("Received unhandled command");
+    loop {
+        tokio::select! {
+            res = proto::recv_command(&mut command_stream) => match res {
+                Ok(Some(proto::ProtoCommand::Closed)) => {
+                    log::debug!("Local tunnel instance has closed the connection");
+                    if let Err(e) = proto::send_command(&mut command_stream, &proto::ProtoCommand::Ack).await {
+                        log::warn!("Failed to send ACK: {e}");
+                    }
+                    break;
+                }
+                Ok(Some(_)) => {
+                    log::debug!("Received unhandled command");
+                }
+                Ok(None) | Err(_) => break,
+            },
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = proto::send_command(&mut command_stream, &proto::ProtoCommand::Closed).await;
+                break;
+            }
         }
     }
 
-    let _ = close_tcpwait_sender.send(CloseAction::CloseStream).await;
-}
-
-async fn send_ack_and_close(
-    sender_arc: Arc<Mutex<s2n_quic::stream::SendStream>>,
-    close_tcpwait_sender: Sender<CloseAction>,
-) {
-    let mut guard = sender_arc.lock().await;
-    if let Err(e) = proto::send_command(&mut *guard, &proto::ProtoCommand::Ack).await {
-        log::warn!("Failed to send ACK: {e}");
-    }
-    drop(guard);
-
-    if let Err(e) = close_tcpwait_sender.send(CloseAction::CloseStream).await {
-        log::warn!("Failed to send CloseStream action: {e}");
-    }
+    let _ = close_tcpwait_sender.send(()).await;
 }

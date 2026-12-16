@@ -175,15 +175,21 @@ impl TunnelGroups {
         Ok(())
     }
 
-    pub async fn unregister(&self, group: &str, conn: &SharedConnection) {
+    /// Remove a client from a group. Returns `true` if the client was present.
+    pub async fn unregister(&self, group: &str, conn: &SharedConnection) -> bool {
         let mut map = self.clients.lock().await;
         if let Some(pool) = map.get_mut(group) {
+            let before = pool.entries.len();
             pool.entries.retain(|c| !Arc::ptr_eq(c, conn));
-            log::info!(
-                "Client left group {group} ({} active)",
-                pool.entries.len()
-            );
+            if pool.entries.len() < before {
+                log::info!(
+                    "Client left group {group} ({} active)",
+                    pool.entries.len()
+                );
+                return true;
+            }
         }
+        false
     }
 
     /// Round-robin next client for a group.
