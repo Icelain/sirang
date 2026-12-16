@@ -226,10 +226,11 @@ fn escape(s: &str) -> String {
 }
 
 /// Start a background task serving Prometheus metrics and health on the management address.
+/// Returns the actual bound address (useful when binding to port 0 in tests).
 pub async fn serve_management(
     addr: std::net::SocketAddr,
     metrics: Metrics,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
+) -> Result<std::net::SocketAddr, Box<dyn std::error::Error + Send + Sync + 'static>> {
     use http_body_util::Full;
     use hyper::body::Bytes;
     use hyper::server::conn::http1;
@@ -239,8 +240,9 @@ pub async fn serve_management(
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind(addr).await?;
+    let bound_addr = listener.local_addr()?;
     log::info!(
-        "Management / metrics listening on {addr} (GET /metrics, GET /healthz, GET /health)"
+        "Management / metrics listening on {bound_addr} (GET /metrics, GET /healthz, GET /health)"
     );
 
     tokio::spawn(async move {
@@ -291,7 +293,7 @@ pub async fn serve_management(
         }
     });
 
-    Ok(())
+    Ok(bound_addr)
 }
 
 #[cfg(test)]
@@ -344,13 +346,11 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpStream;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
         let m = Metrics::new();
         m.registration("g", "ok");
-        serve_management(addr, m.clone()).await.unwrap();
+        let addr = serve_management("127.0.0.1:0".parse().unwrap(), m.clone())
+            .await
+            .unwrap();
 
         async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
             let mut s = TcpStream::connect(addr).await.unwrap();

@@ -20,12 +20,14 @@ pub fn cert_addr_from_quic(quic_addr: SocketAddr) -> SocketAddr {
 }
 
 /// Start a background task that serves the PEM certificate to any connecting client.
+/// Returns the actual bound address (useful when binding to port 0 in tests).
 pub async fn serve_cert(
     listen_addr: SocketAddr,
     cert_pem: String,
-) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+) -> Result<SocketAddr, Box<dyn Error + Send + Sync + 'static>> {
     let listener = TcpListener::bind(listen_addr).await?;
-    log::info!("Certificate server listening on {listen_addr}");
+    let bound_addr = listener.local_addr()?;
+    log::info!("Certificate server listening on {bound_addr}");
 
     tokio::spawn(async move {
         loop {
@@ -48,7 +50,7 @@ pub async fn serve_cert(
         }
     });
 
-    Ok(())
+    Ok(bound_addr)
 }
 
 /// Download the remote certificate over TCP.
@@ -156,13 +158,9 @@ mod tests {
     #[tokio::test]
     async fn test_serve_and_fetch_cert() {
         let cert_pem = include_str!("../test_cert.pem").to_string();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        serve_cert(addr, cert_pem.clone()).await.unwrap();
-        // give the task a moment to bind
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let addr = serve_cert("127.0.0.1:0".parse().unwrap(), cert_pem.clone())
+            .await
+            .unwrap();
 
         let fetched = fetch_cert(addr).await.unwrap();
         assert!(fetched.contains("BEGIN CERTIFICATE"));
@@ -199,13 +197,11 @@ mod tests {
     #[tokio::test]
     async fn test_load_or_fetch_downloads_and_caches() {
         let cert_pem = include_str!("../test_cert.pem").to_string();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let cert_addr = listener.local_addr().unwrap();
-        drop(listener);
-        serve_cert(cert_addr, cert_pem.clone()).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let cert_addr = serve_cert("127.0.0.1:0".parse().unwrap(), cert_pem.clone())
+            .await
+            .unwrap();
 
-        // load_or_fetch uses quic_port + 1; bind cert server on that derived port via fake quic addr
+        // load_or_fetch uses quic_port + 1; derive fake quic addr pointing at cert_addr
         let quic_port = cert_addr.port().saturating_sub(CERT_PORT_OFFSET);
         let quic_addr = SocketAddr::new(cert_addr.ip(), quic_port);
 
@@ -223,12 +219,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_load_or_fetch_refetches_corrupt_cache() {
+        let cert_pem = include_str!("../test_cert.pem").to_string();
+        let cert_addr = serve_cert("127.0.0.1:0".parse().unwrap(), cert_pem.clone())
+            .await
+            .unwrap();
+        let quic_addr = SocketAddr::new(
+            cert_addr.ip(),
+            cert_addr.port().saturating_sub(CERT_PORT_OFFSET),
+        );
+
+        let dir = std::env::temp_dir().join(format!("sirang_cert_corrupt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("bad.pem");
+        std::fs::write(&cache, "corrupt data").unwrap();
+
+        let loaded = load_or_fetch_cert("localhost", quic_addr, &cache)
+            .await
+            .unwrap();
+        assert_eq!(loaded, cert_pem);
+        assert_eq!(std::fs::read_to_string(&cache).unwrap(), cert_pem);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn test_fetch_cert_rejects_non_pem() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        serve_cert(addr, "not a cert".into()).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let addr = serve_cert("127.0.0.1:0".parse().unwrap(), "not a cert".into())
+            .await
+            .unwrap();
         assert!(fetch_cert(addr).await.is_err());
     }
 }
