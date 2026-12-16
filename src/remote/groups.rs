@@ -3,7 +3,7 @@
 //! Clients register into a named group; the remote HTTP listener routes by
 //! Host / X-Forwarded-Host and picks a registered client via round-robin.
 
-use crate::errors::GenericError;
+use crate::common::proto;
 use base64::Engine;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -142,7 +142,9 @@ impl TunnelGroups {
                 let (user, pass) = decoded
                     .split_once(':')
                     .ok_or_else(|| "invalid basic credentials format".to_string())?;
-                if user == basic.username && pass == basic.password {
+                if proto::passwords_equal(&basic.username, user)
+                    && proto::passwords_equal(&basic.password, pass)
+                {
                     return Ok(());
                 }
                 return Err("unauthorized".to_string());
@@ -150,7 +152,9 @@ impl TunnelGroups {
         }
 
         if let Some(bearer) = &auth.bearer {
-            if scheme.eq_ignore_ascii_case("Bearer") && payload.trim() == bearer.token {
+            if scheme.eq_ignore_ascii_case("Bearer")
+                && proto::passwords_equal(&bearer.token, payload.trim())
+            {
                 return Ok(());
             }
         }
@@ -212,46 +216,9 @@ fn host_only(host: &str) -> &str {
     host
 }
 
-/// Parse `REGISTER <group>[ <scheme> <payload>]` line from the registration stream.
-pub fn parse_register_line(line: &str) -> Result<(String, Option<String>), Box<dyn std::error::Error + Send + Sync + 'static>> {
-    let line = line.trim();
-    let rest = line
-        .strip_prefix("REGISTER ")
-        .ok_or_else(|| GenericError("expected REGISTER command".into()))?;
-    let mut parts = rest.splitn(3, ' ');
-    let group = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| GenericError("missing group name".into()))?
-        .to_string();
-    let scheme = parts.next();
-    let payload = parts.next();
-    let authorization = match (scheme, payload) {
-        (Some(s), Some(p)) => Some(format!("{s} {p}")),
-        (Some(_), None) => {
-            return Err(Box::new(GenericError(
-                "REGISTER auth requires scheme and payload".into(),
-            )))
-        }
-        _ => None,
-    };
-    Ok((group, authorization))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_parse_register() {
-        let (g, a) = parse_register_line("REGISTER localhost").unwrap();
-        assert_eq!(g, "localhost");
-        assert!(a.is_none());
-
-        let (g, a) = parse_register_line("REGISTER g Basic dXNlcjpwYXNz").unwrap();
-        assert_eq!(g, "g");
-        assert_eq!(a.as_deref(), Some("Basic dXNlcjpwYXNz"));
-    }
 
     #[test]
     fn test_auth_basic() {
@@ -350,13 +317,6 @@ groups:
         assert_eq!(groups.resolve_group("web.local").as_deref(), Some("web"));
         assert!(groups.authenticate("web", Some("Bearer t0ken")).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_parse_register_errors() {
-        assert!(parse_register_line("NOPE").is_err());
-        assert!(parse_register_line("REGISTER ").is_err());
-        assert!(parse_register_line("REGISTER g Basic").is_err());
     }
 
     #[tokio::test]
