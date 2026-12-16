@@ -85,6 +85,9 @@ async fn run_group_http_mode(
 
     log::info!("QUIC tunnel listener on {}", config.quic_address);
     log::info!("HTTP reverse-proxy listener on {http_addr}");
+    if let Some(ref path) = config.groups_path {
+        log::info!("Loaded tunnel groups from {}", path.display());
+    }
     log::info!("Tunnel groups: {:?}", groups.group_names());
 
     let groups_accept = groups.clone();
