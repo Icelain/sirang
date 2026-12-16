@@ -76,7 +76,16 @@ async fn handle_incoming_connections(
     mut quic_conn: Connection,
     buffer_size: usize,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    while let Ok((tcp_stream, _tcp_addr)) = tcp_listener.accept().await {
+    loop {
+        let (tcp_stream, _tcp_addr) = tokio::select! {
+            res = tcp_listener.accept() => res?,
+            res = tokio::signal::ctrl_c() => {
+                if res.is_ok() {
+                    log::info!("Received Ctrl-C signal, shutting down forward local...");
+                }
+                break;
+            }
+        };
         let quic_bidirectional_stream = quic_conn.open_bidirectional_stream().await?;
         spawn_connection_handler(tcp_stream, quic_bidirectional_stream, buffer_size);
     }
