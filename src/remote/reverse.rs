@@ -324,6 +324,7 @@ async fn proxy_request(
     groups: TunnelGroups,
     metrics: Metrics,
 ) -> Result<Response<Full<Bytes>>, std::io::Error> {
+    let _inflight = metrics.track_inflight();
     let start = Instant::now();
 
     let host_header = req
