@@ -57,8 +57,8 @@ impl RemoteConfig {
                 tcp_reverse_address: Some(SocketAddr::from_str("0.0.0.0:5000").unwrap()),
                 quic_address: SocketAddr::from_str("0.0.0.0:4433").unwrap(),
                 cert_address: None,
-                tls_key: String::new(),
                 tls_cert: String::new(),
+                tls_key: String::new(),
                 buffer_size: DEFAULT_BUFSIZE,
                 http_address: None,
                 tunnel_groups: None,
@@ -79,13 +79,14 @@ impl RemoteConfig {
         self.http_address.is_some() && self.tunnel_groups.is_some()
     }
 
-    pub fn set_default_group(
-        &mut self,
-        name: &str,
-        hosts: Vec<String>,
-        auth: AuthConfig,
-    ) {
+    pub fn set_default_group(&mut self, name: &str, hosts: Vec<String>, auth: AuthConfig) {
         self.tunnel_groups = Some(TunnelGroups::single_group(name, hosts, auth));
+    }
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self::new(&TunnelType::Forward)
     }
 }
 
@@ -97,7 +98,8 @@ mod tests {
 
     #[test]
     fn test_remote_config_defaults() {
-        let f = RemoteConfig::new(&TunnelType::Forward);
+        let f = RemoteConfig::default();
+        assert_eq!(f.tunnel_type, TunnelType::Forward);
         assert!(f.tcp_forward_address.is_none());
         assert!(!f.is_group_http_mode());
         assert_eq!(f.quic_address.port(), 4433);
