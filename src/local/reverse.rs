@@ -99,28 +99,16 @@ async fn register_with_group(
 
     let mut stream = quic_client.open_bidirectional_stream().await?;
 
-    // Remote may challenge for a connect password before accepting REGISTER.
-    if config.connect_password.is_some() {
-        answer_password_challenge(&mut stream, config.connect_password.as_deref()).await?;
-    }
+    complete_connect_auth(&mut stream, config.connect_password.as_deref()).await?;
 
-    let cmd = ProtoCommand::REGISTER {
+    let cmd = ProtoCommand::Register {
         group: group.clone(),
         authorization: config.authorization.clone(),
     };
-    stream.send(cmd.deserialize()).await?;
+    proto::send_command(&mut stream, &cmd).await?;
 
-    let resp = match stream.receive().await? {
-        Some(d) => d,
-        None => {
-            return Err(Box::new(GenericError(
-                "no registration response from remote".into(),
-            )))
-        }
-    };
-
-    match ProtoCommand::serialize(resp) {
-        Some(ProtoCommand::REGISTERED) => Ok(()),
+    match proto::recv_command(&mut stream).await? {
+        Some(ProtoCommand::Registered) => Ok(()),
         Some(ProtoCommand::RegisterErr(msg)) => Err(Box::new(GenericError(format!(
             "registration rejected: {msg}"
         )))),
@@ -130,60 +118,60 @@ async fn register_with_group(
         Some(ProtoCommand::AuthErr(msg)) => Err(Box::new(GenericError(format!(
             "connect password rejected: {msg}"
         )))),
-        _ => Err(Box::new(GenericError(
-            "unexpected registration response".into(),
+        None => Err(Box::new(GenericError(
+            "no registration response from remote".into(),
         ))),
+        other => Err(Box::new(GenericError(format!(
+            "unexpected registration response: {other:?}"
+        )))),
     }
 }
 
-/// Respond to AUTH_REQUIRED from the remote with AUTH / wait for AUTH_OK.
-async fn answer_password_challenge(
+/// Complete the initial connect-password handshake with the remote.
+/// Remote always sends either `AuthOk` (no password required) or `AuthRequired`.
+async fn complete_connect_auth(
     stream: &mut BidirectionalStream,
     password: Option<&str>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    let data = stream
-        .receive()
-        .await?
-        .ok_or_else(|| GenericError("remote closed during password challenge".into()))?;
-
-    match ProtoCommand::serialize(data) {
-        Some(ProtoCommand::AuthRequired) => {}
-        Some(ProtoCommand::AuthErr(msg)) => {
-            return Err(Box::new(GenericError(format!(
-                "connect password rejected: {msg}"
-            ))));
-        }
-        other => {
-            return Err(Box::new(GenericError(format!(
-                "expected AUTH_REQUIRED from remote, got {other:?}"
-            ))));
-        }
-    }
-
-    let password = password.ok_or_else(|| {
-        GenericError("remote requires a connect password; pass --connect-password".into())
-    })?;
-
-    stream
-        .send(ProtoCommand::Auth(password.to_string()).deserialize())
-        .await?;
-
-    let resp = stream
-        .receive()
-        .await?
-        .ok_or_else(|| GenericError("no AUTH response from remote".into()))?;
-
-    match ProtoCommand::serialize(resp) {
+    match proto::recv_command(stream).await? {
         Some(ProtoCommand::AuthOk) => {
-            log::info!("Connect password accepted by remote");
+            if password.is_some() {
+                log::debug!("Remote did not require a connect password");
+            }
             Ok(())
+        }
+        Some(ProtoCommand::AuthRequired) => {
+            let password = password.ok_or_else(|| {
+                GenericError("remote requires a connect password; pass --connect-password".into())
+            })?;
+
+            proto::send_command(stream, &ProtoCommand::Auth(password.to_string())).await?;
+
+            match proto::recv_command(stream).await? {
+                Some(ProtoCommand::AuthOk) => {
+                    log::info!("Connect password accepted by remote");
+                    Ok(())
+                }
+                Some(ProtoCommand::AuthErr(msg)) => Err(Box::new(GenericError(format!(
+                    "connect password rejected: {msg}"
+                )))),
+                None => Err(Box::new(GenericError(
+                    "no AUTH response from remote".into(),
+                ))),
+                other => Err(Box::new(GenericError(format!(
+                    "unexpected response to AUTH: {other:?}"
+                )))),
+            }
         }
         Some(ProtoCommand::AuthErr(msg)) => Err(Box::new(GenericError(format!(
             "connect password rejected: {msg}"
         )))),
-        _ => Err(Box::new(GenericError(
-            "unexpected response to AUTH".into(),
+        None => Err(Box::new(GenericError(
+            "remote closed during connect handshake".into(),
         ))),
+        other => Err(Box::new(GenericError(format!(
+            "unexpected connect handshake command from remote: {other:?}"
+        )))),
     }
 }
 
@@ -230,43 +218,16 @@ async fn perform_handshake(
     command_stream: &mut BidirectionalStream,
     connect_password: Option<&str>,
 ) -> Result<SocketAddr, Box<dyn Error + Send + Sync + 'static>> {
-    let handshake_data = receive_handshake_data(command_stream).await?;
-    let cmd = serialize_handshake_command(handshake_data)?;
+    complete_connect_auth(command_stream, connect_password).await?;
 
-    let cmd = match cmd {
-        ProtoCommand::AuthRequired => {
-            let password = connect_password.ok_or_else(|| {
-                GenericError("remote requires a connect password; pass --connect-password".into())
-            })?;
-            command_stream
-                .send(ProtoCommand::Auth(password.to_string()).deserialize())
-                .await?;
-            let resp = receive_handshake_data(command_stream).await?;
-            match serialize_handshake_command(resp)? {
-                ProtoCommand::AuthOk => {
-                    log::info!("Connect password accepted by remote");
-                    let next = receive_handshake_data(command_stream).await?;
-                    serialize_handshake_command(next)?
-                }
-                ProtoCommand::AuthErr(msg) => {
-                    return Err(Box::new(GenericError(format!(
-                        "connect password rejected: {msg}"
-                    ))));
-                }
-                _ => {
-                    return Err(Box::new(GenericError(
-                        "unexpected response to AUTH".into(),
-                    )));
-                }
-            }
-        }
-        other => other,
-    };
+    let cmd = proto::recv_command(command_stream)
+        .await?
+        .ok_or_else(|| GenericError("Unable to receive handshake data".to_string()))?;
 
     log::debug!("Handshake complete");
 
     match cmd {
-        ProtoCommand::CONNECTED(socket_addr) => Ok(socket_addr),
+        ProtoCommand::Connected(socket_addr) => Ok(socket_addr),
         ProtoCommand::AuthErr(msg) => Err(Box::new(GenericError(format!(
             "connect password rejected: {msg}"
         )))),
@@ -274,28 +235,6 @@ async fn perform_handshake(
             "Invalid command from remote instance".to_string(),
         ))),
     }
-}
-
-async fn receive_handshake_data(
-    command_stream: &mut BidirectionalStream,
-) -> Result<Bytes, Box<dyn Error + Send + Sync + 'static>> {
-    match command_stream.receive().await {
-        Ok(Some(data)) => Ok(data),
-        Err(_) | Ok(None) => Err(Box::new(GenericError(
-            "Unable to receive handshake data".to_string(),
-        ))),
-    }
-}
-
-fn serialize_handshake_command(
-    data: Bytes,
-) -> Result<ProtoCommand, Box<dyn Error + Send + Sync + 'static>> {
-    proto::ProtoCommand::serialize(data).ok_or_else(|| {
-        let err: Box<dyn Error + Send + Sync + 'static> = Box::new(GenericError(
-            "Unable to deserialize handshake data".to_string(),
-        ));
-        err
-    })
 }
 
 fn spawn_tunnel_handler(
@@ -442,27 +381,25 @@ async fn handle_command_stream(
 
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            if let Err(e) = sender.send(ProtoCommand::CLOSED.deserialize()).await {
+            if let Err(e) = proto::send_command(&mut sender, &ProtoCommand::Closed).await {
                 log::warn!("Could not send CLOSED to remote reverse tunnel instance: {e}");
             }
         }
     });
 
-    while let Ok(Some(cmd_data)) = receiver.receive().await {
-        if let Some(cmd) = proto::ProtoCommand::serialize(cmd_data) {
-            match cmd {
-                ProtoCommand::CLOSED => {
-                    log::info!("Remote tunnel instance has closed the connection");
-                    let _ = close_channel_sender.send(()).await;
-                    break;
-                }
-                ProtoCommand::ACK => {
-                    log::info!("Closing local instance");
-                    let _ = close_channel_sender.send(()).await;
-                    break;
-                }
-                _ => {}
+    while let Ok(Some(cmd)) = proto::recv_command(&mut receiver).await {
+        match cmd {
+            ProtoCommand::Closed => {
+                log::info!("Remote tunnel instance has closed the connection");
+                let _ = close_channel_sender.send(()).await;
+                break;
             }
+            ProtoCommand::Ack => {
+                log::info!("Closing local instance");
+                let _ = close_channel_sender.send(()).await;
+                break;
+            }
+            _ => {}
         }
     }
 }
