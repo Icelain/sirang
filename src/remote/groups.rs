@@ -9,11 +9,10 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::{Arc, RwLock};
 
-/// A registered local client connection (shared for concurrent stream opens).
-pub type SharedConnection = Arc<Mutex<s2n_quic::Connection>>;
+/// A registered local client connection handle (lock-free concurrent stream opens).
+pub type SharedConnection = Arc<s2n_quic::connection::Handle>;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GroupsFile {
@@ -45,23 +44,29 @@ pub struct BearerAuth {
     pub token: String,
 }
 
+struct TunnelGroupsInner {
+    /// group name -> config (immutable after construction)
+    configs: HashMap<String, GroupConfig>,
+    /// host (lowercase) -> group name (immutable after construction)
+    host_index: HashMap<String, String>,
+    /// group name -> round-robin clients (outer map immutable; per-group RwLock)
+    clients: HashMap<String, ClientPool>,
+}
+
 #[derive(Clone)]
 pub struct TunnelGroups {
-    /// group name -> config
-    configs: HashMap<String, GroupConfig>,
-    /// host (lowercase) -> group name
-    host_index: HashMap<String, String>,
-    /// group name -> round-robin clients
-    clients: Arc<Mutex<HashMap<String, ClientPool>>>,
+    inner: Arc<TunnelGroupsInner>,
 }
 
 struct ClientPool {
-    entries: Vec<SharedConnection>,
+    entries: RwLock<Vec<SharedConnection>>,
     next: AtomicUsize,
 }
 
 impl TunnelGroups {
-    pub fn from_file(path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync + 'static>> {
+    pub fn from_file(
+        path: &Path,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync + 'static>> {
         let raw = std::fs::read_to_string(path)?;
         let file: GroupsFile = serde_yaml::from_str(&raw)?;
         Ok(Self::from_configs(file.groups))
@@ -87,7 +92,7 @@ impl TunnelGroups {
             clients.insert(
                 name.clone(),
                 ClientPool {
-                    entries: Vec::new(),
+                    entries: RwLock::new(Vec::new()),
                     next: AtomicUsize::new(0),
                 },
             );
@@ -100,23 +105,31 @@ impl TunnelGroups {
                 .or_insert_with(|| name.clone());
         }
         Self {
-            configs,
-            host_index,
-            clients: Arc::new(Mutex::new(clients)),
+            inner: Arc::new(TunnelGroupsInner {
+                configs,
+                host_index,
+                clients,
+            }),
         }
     }
 
     pub fn group_names(&self) -> Vec<String> {
-        self.configs.keys().cloned().collect()
+        self.inner.configs.keys().cloned().collect()
     }
 
-    pub fn resolve_group(&self, host: &str) -> Option<String> {
+    pub fn resolve_group(&self, host: &str) -> Option<&str> {
         let host = strip_host_port(host);
-        self.host_index.get(&host.to_ascii_lowercase()).cloned()
+        if host.bytes().all(|b| !b.is_ascii_uppercase()) {
+            self.inner.host_index.get(host).map(String::as_str)
+        } else {
+            let lower = host.to_ascii_lowercase();
+            self.inner.host_index.get(&lower).map(String::as_str)
+        }
     }
 
     pub fn authenticate(&self, group: &str, authorization: Option<&str>) -> Result<(), String> {
         let cfg = self
+            .inner
             .configs
             .get(group)
             .ok_or_else(|| format!("unknown tunnel group {group:?}"))?;
@@ -163,44 +176,44 @@ impl TunnelGroups {
     }
 
     pub async fn register(&self, group: &str, conn: SharedConnection) -> Result<(), String> {
-        let mut map = self.clients.lock().await;
-        let pool = map
-            .get_mut(group)
+        let pool = self
+            .inner
+            .clients
+            .get(group)
             .ok_or_else(|| format!("unknown tunnel group {group:?}"))?;
-        pool.entries.push(conn);
+        let mut entries = pool.entries.write().unwrap();
+        entries.push(conn);
         log::info!(
             "Client registered on group {group} ({} active)",
-            pool.entries.len()
+            entries.len()
         );
         Ok(())
     }
 
     /// Remove a client from a group. Returns `true` if the client was present.
     pub async fn unregister(&self, group: &str, conn: &SharedConnection) -> bool {
-        let mut map = self.clients.lock().await;
-        if let Some(pool) = map.get_mut(group) {
-            let before = pool.entries.len();
-            pool.entries.retain(|c| !Arc::ptr_eq(c, conn));
-            if pool.entries.len() < before {
-                log::info!(
-                    "Client left group {group} ({} active)",
-                    pool.entries.len()
-                );
+        if let Some(pool) = self.inner.clients.get(group) {
+            let mut entries = pool.entries.write().unwrap();
+            let before = entries.len();
+            entries.retain(|c| !Arc::ptr_eq(c, conn));
+            if entries.len() < before {
+                log::info!("Client left group {group} ({} active)", entries.len());
                 return true;
             }
         }
         false
     }
 
-    /// Round-robin next client for a group.
-    pub async fn next_client(&self, group: &str) -> Option<SharedConnection> {
-        let map = self.clients.lock().await;
-        let pool = map.get(group)?;
-        if pool.entries.is_empty() {
+    /// Lock-free-friendly round-robin next client for a group.
+    pub fn next_client(&self, group: &str) -> Option<SharedConnection> {
+        let pool = self.inner.clients.get(group)?;
+        let entries = pool.entries.read().unwrap();
+        let len = entries.len();
+        if len == 0 {
             return None;
         }
-        let i = pool.next.fetch_add(1, Ordering::Relaxed) % pool.entries.len();
-        Some(pool.entries[i].clone())
+        let i = pool.next.fetch_add(1, Ordering::Relaxed) % len;
+        Some(entries[i].clone())
     }
 }
 
@@ -261,13 +274,13 @@ mod tests {
             vec!["example.test".into(), "localhost".into(), "[::1]".into()],
             AuthConfig::default(),
         );
-        assert_eq!(groups.resolve_group("example.test").as_deref(), Some("app"));
-        assert_eq!(groups.resolve_group("localhost:8181").as_deref(), Some("app"));
-        assert_eq!(groups.resolve_group("[::1]:8181").as_deref(), Some("app"));
-        assert_eq!(groups.resolve_group("[::1]").as_deref(), Some("app"));
+        assert_eq!(groups.resolve_group("example.test"), Some("app"));
+        assert_eq!(groups.resolve_group("localhost:8181"), Some("app"));
+        assert_eq!(groups.resolve_group("[::1]:8181"), Some("app"));
+        assert_eq!(groups.resolve_group("[::1]"), Some("app"));
         assert!(groups.resolve_group("unknown.example").is_none());
         // group name itself is also a host key
-        assert_eq!(groups.resolve_group("app").as_deref(), Some("app"));
+        assert_eq!(groups.resolve_group("app"), Some("app"));
 
         assert_eq!(strip_host_port("127.0.0.1:8080"), "127.0.0.1");
         assert_eq!(strip_host_port("foo:bar"), "foo:bar");
@@ -335,7 +348,7 @@ groups:
         .unwrap();
         let groups = TunnelGroups::from_file(&path).unwrap();
         assert!(groups.group_names().contains(&"web".to_string()));
-        assert_eq!(groups.resolve_group("web.local").as_deref(), Some("web"));
+        assert_eq!(groups.resolve_group("web.local"), Some("web"));
         assert!(groups.authenticate("web", Some("Bearer t0ken")).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -345,7 +358,7 @@ groups:
         let groups = TunnelGroups::single_group("g", vec!["h".into()], AuthConfig::default());
         // We cannot easily construct a real QUIC connection here; register on unknown group
         // is tested via authenticate unknown above. Verify next_client empty.
-        assert!(groups.next_client("g").await.is_none());
-        assert!(groups.next_client("missing").await.is_none());
+        assert!(groups.next_client("g").is_none());
+        assert!(groups.next_client("missing").is_none());
     }
 }

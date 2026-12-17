@@ -17,7 +17,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{
         mpsc::{self, Sender},
-        watch, Mutex,
+        watch,
     },
 };
 
@@ -246,7 +246,7 @@ async fn handle_group_registration(
 
     proto::send_command(&mut reg_stream, &proto::ProtoCommand::Registered).await?;
 
-    let shared: SharedConnection = Arc::new(Mutex::new(quic_conn));
+    let shared: SharedConnection = Arc::new(quic_conn.handle());
     if let Err(e) = groups.register(&group, shared.clone()).await {
         metrics.registration(&group, "error");
         return Err(Box::new(GenericError(e)));
@@ -254,6 +254,9 @@ async fn handle_group_registration(
     metrics.registration(&group, "ok");
     metrics.client_registered(&group);
     log::info!("Registered tunnel client from {peer} on group {group}");
+
+    // Keep `quic_conn` alive while monitoring the registration control stream.
+    let _keep_conn = quic_conn;
 
     // Monitor the registration control stream for graceful close, disconnect,
     // or remote shutdown so the client is cleanly unregistered.
@@ -333,20 +336,14 @@ async fn proxy_request(
     let _inflight = metrics.track_inflight();
     let start = Instant::now();
 
-    let host_header = req
+    let host_raw = req
         .headers()
         .get("x-forwarded-host")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            req.headers()
-                .get(HOST)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-        })
-        .unwrap_or_default();
+        .or_else(|| req.headers().get(HOST).and_then(|v| v.to_str().ok()))
+        .unwrap_or("");
 
-    let host_key = strip_host_port(&host_header).to_string();
+    let host_key = strip_host_port(host_raw).to_string();
 
     let Some(group) = groups.resolve_group(&host_key) else {
         log::debug!(target: "sirang::proxy", "unknown host host={host_key}");
@@ -357,9 +354,9 @@ async fn proxy_request(
         ));
     };
 
-    let Some(client) = groups.next_client(&group).await else {
+    let Some(client) = groups.next_client(group) else {
         log::debug!(target: "sirang::proxy", "no clients group={group} host={host_key}");
-        metrics.proxy_request(&host_key, &group, 502, start.elapsed());
+        metrics.proxy_request(&host_key, group, 502, start.elapsed());
         return Ok(framed_error(
             StatusCode::BAD_GATEWAY,
             b"bad gateway: no tunnel clients",
@@ -398,11 +395,10 @@ async fn proxy_request(
     let outbound = Request::from_parts(parts, Full::new(body_bytes));
 
     let quic_stream = {
-        let mut guard = client.lock().await;
-        match guard.open_bidirectional_stream().await {
+        let mut handle = (*client).clone();
+        match handle.open_bidirectional_stream().await {
             Ok(s) => s,
             Err(e) => {
-                drop(guard);
                 log::warn!(target: "sirang::proxy", "open stream failed group={group}: {e}");
                 if groups.unregister(&group, &client).await {
                     metrics.client_unregistered(&group);
