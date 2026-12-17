@@ -3,8 +3,10 @@ use super::groups::{strip_host_port, SharedConnection, TunnelGroups};
 use super::metrics::{self, Metrics};
 use crate::{cert, common::proto, errors::GenericError, quic};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use http_body_util::Full;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use hyper::client::conn::http1 as client_http1;
 use hyper::header::{HeaderValue, CONNECTION, HOST, VIA};
 use hyper::server::conn::http1 as server_http1;
@@ -301,6 +303,7 @@ async fn serve_http_proxy(
                 return Ok(());
             }
         };
+        let _ = stream.set_nodelay(true);
         let groups = groups.clone();
         let metrics = metrics.clone();
         tokio::spawn(async move {
@@ -314,6 +317,8 @@ async fn serve_http_proxy(
             if let Err(e) = server_http1::Builder::new()
                 .preserve_header_case(true)
                 .title_case_headers(false)
+                .max_buf_size(256 * 1024)
+                .writev(true)
                 .serve_connection(io, svc)
                 .await
             {
@@ -323,12 +328,56 @@ async fn serve_http_proxy(
     }
 }
 
-/// Proxy an inbound HTTP/1 request onto a tunnel client using framed HTTP/1 over QUIC.
+enum ProxyBody {
+    Incoming(Incoming),
+    Full(Full<Bytes>),
+}
+
+impl Body for ProxyBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            ProxyBody::Incoming(inner) => Pin::new(inner).poll_frame(cx),
+            ProxyBody::Full(inner) => Pin::new(inner)
+                .poll_frame(cx)
+                .map_err(|never| match never {}),
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        match self {
+            ProxyBody::Incoming(inner) => inner.is_end_stream(),
+            ProxyBody::Full(inner) => inner.is_end_stream(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            ProxyBody::Incoming(inner) => inner.size_hint(),
+            ProxyBody::Full(inner) => inner.size_hint(),
+        }
+    }
+}
+
+#[inline]
+fn full_body(bytes: Bytes) -> ProxyBody {
+    ProxyBody::Full(Full::new(bytes))
+}
+
+/// Proxy an inbound HTTP/1 request onto a tunnel client using streamed HTTP/1 over QUIC.
 async fn proxy_request(
     req: Request<Incoming>,
     groups: TunnelGroups,
     metrics: Metrics,
-) -> Result<Response<Full<Bytes>>, std::io::Error> {
+) -> Result<Response<ProxyBody>, std::io::Error> {
     let _inflight = metrics.track_inflight();
     let start = Instant::now();
 
@@ -369,32 +418,13 @@ async fn proxy_request(
     let uri = req.uri().clone();
     let (mut parts, body) = req.into_parts();
 
-    // Collect body so we can set a definitive Content-Length (correct HTTP framing).
-    let body_bytes = match body.collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) => {
-            metrics.proxy_error();
-            return Err(std::io::Error::other(e));
-        }
-    };
-
-    // Strip hop-by-hop headers before framing onto the tunnel.
+    // Strip hop-by-hop headers before framing onto the tunnel; stream body directly.
     strip_hop_by_hop(&mut parts.headers);
     parts
         .headers
         .append(VIA, HeaderValue::from_static("1.1 sirang"));
-    // Ensure Content-Length matches framed body when present.
-    parts.headers.remove(hyper::header::TRANSFER_ENCODING);
-    if !body_bytes.is_empty() {
-        parts.headers.insert(
-            hyper::header::CONTENT_LENGTH,
-            HeaderValue::from_str(&body_bytes.len().to_string()).unwrap(),
-        );
-    } else {
-        parts.headers.remove(hyper::header::CONTENT_LENGTH);
-    }
 
-    let outbound = Request::from_parts(parts, Full::new(body_bytes));
+    let outbound = Request::from_parts(parts, body);
 
     let quic_stream = {
         let mut guard = client.lock().await;
@@ -419,6 +449,8 @@ async fn proxy_request(
     let io = TokioIo::new(quic_stream);
     let (mut sender, conn) = match client_http1::Builder::new()
         .preserve_header_case(true)
+        .max_buf_size(256 * 1024)
+        .writev(true)
         .handshake(io)
         .await
     {
@@ -452,26 +484,14 @@ async fn proxy_request(
 
     let status = response.status();
     let (mut res_parts, res_body) = response.into_parts();
-    let res_bytes = match res_body.collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) => {
-            metrics.proxy_error();
-            return Err(std::io::Error::other(e));
-        }
-    };
+    let body_len = res_body.size_hint().exact().unwrap_or(0);
 
     strip_hop_by_hop(&mut res_parts.headers);
-    res_parts.headers.remove(hyper::header::TRANSFER_ENCODING);
     let body_forbidden = status.is_informational()
         || status == StatusCode::NO_CONTENT
         || status == StatusCode::NOT_MODIFIED
         || method == hyper::Method::HEAD;
-    if !body_forbidden {
-        res_parts.headers.insert(
-            hyper::header::CONTENT_LENGTH,
-            HeaderValue::from_str(&res_bytes.len().to_string()).unwrap(),
-        );
-    } else {
+    if body_forbidden {
         res_parts.headers.remove(hyper::header::CONTENT_LENGTH);
     }
     res_parts
@@ -484,21 +504,21 @@ async fn proxy_request(
         target: "sirang::proxy",
         "{method} {uri} host={host_key} group={group} status={} bytes={} latency_ms={:.2}",
         status.as_u16(),
-        res_bytes.len(),
+        body_len,
         elapsed.as_secs_f64() * 1000.0
     );
 
-    Ok(Response::from_parts(res_parts, Full::new(res_bytes)))
+    Ok(Response::from_parts(res_parts, ProxyBody::Incoming(res_body)))
 }
 
-fn framed_error(status: StatusCode, body: &'static [u8]) -> Response<Full<Bytes>> {
+fn framed_error(status: StatusCode, body: &'static [u8]) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
         .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(hyper::header::CONTENT_LENGTH, body.len())
         .header(CONNECTION, "close")
         .header(VIA, "1.1 sirang")
-        .body(Full::new(Bytes::from_static(body)))
+        .body(full_body(Bytes::from_static(body)))
         .unwrap()
 }
 

@@ -6,7 +6,9 @@ use crate::{
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
@@ -238,6 +240,8 @@ async fn handle_http_tunnel(
     if let Err(e) = server_http1::Builder::new()
         .preserve_header_case(true)
         .title_case_headers(false)
+        .max_buf_size(256 * 1024)
+        .writev(true)
         .serve_connection(io, service)
         .await
     {
@@ -247,45 +251,80 @@ async fn handle_http_tunnel(
     Ok(())
 }
 
+enum LocalBody {
+    Incoming(Incoming),
+    Full(Full<Bytes>),
+}
+
+impl Body for LocalBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            LocalBody::Incoming(inner) => Pin::new(inner).poll_frame(cx),
+            LocalBody::Full(inner) => Pin::new(inner)
+                .poll_frame(cx)
+                .map_err(|never| match never {}),
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        match self {
+            LocalBody::Incoming(inner) => inner.is_end_stream(),
+            LocalBody::Full(inner) => inner.is_end_stream(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            LocalBody::Incoming(inner) => inner.size_hint(),
+            LocalBody::Full(inner) => inner.size_hint(),
+        }
+    }
+}
+
 async fn proxy_http(
     req: Request<Incoming>,
     local_tcp_addr: SocketAddr,
     print_requests: bool,
-) -> Result<Response<Full<Bytes>>, std::io::Error> {
+) -> Result<Response<Incoming>, std::io::Error> {
     let method = req.method().clone();
     let uri = req.uri().clone();
-    let (parts, body) = req.into_parts();
-    let body_bytes = body
-        .collect()
-        .await
-        .map_err(|e| std::io::Error::other(format!("Failed to read request body: {e}")))?
-        .to_bytes();
 
-    if print_requests {
+    let outbound: Request<LocalBody> = if print_requests {
+        let (parts, body) = req.into_parts();
+        let body_bytes = body
+            .collect()
+            .await
+            .map_err(|e| std::io::Error::other(format!("Failed to read request body: {e}")))?
+            .to_bytes();
         display_http_request(&parts, &body_bytes);
-    }
+        Request::from_parts(parts, LocalBody::Full(Full::new(body_bytes)))
+    } else {
+        let (parts, body) = req.into_parts();
+        Request::from_parts(parts, LocalBody::Incoming(body))
+    };
 
-    let outbound = Request::from_parts(parts, Full::new(body_bytes));
     let response = send_to_local(outbound, local_tcp_addr)
         .await
         .map_err(std::io::Error::other)?;
-
-    let (res_parts, res_body) = response.into_parts();
-    let res_bytes = res_body
-        .collect()
-        .await
-        .map_err(|e| std::io::Error::other(format!("Failed to read response body: {e}")))?
-        .to_bytes();
 
     log::info!(
         "HTTP {} {} -> {} ({} bytes)",
         method,
         uri,
-        res_parts.status,
-        res_bytes.len()
+        response.status(),
+        response.body().size_hint().exact().unwrap_or(0)
     );
 
-    Ok(Response::from_parts(res_parts, Full::new(res_bytes)))
+    Ok(response)
 }
 
 fn display_http_request(parts: &hyper::http::request::Parts, body: &Bytes) {
@@ -308,16 +347,19 @@ fn display_http_request(parts: &hyper::http::request::Parts, body: &Bytes) {
 }
 
 async fn send_to_local(
-    req: Request<Full<Bytes>>,
+    req: Request<LocalBody>,
     local_tcp_addr: SocketAddr,
 ) -> Result<Response<Incoming>, String> {
     let stream = TcpStream::connect(local_tcp_addr)
         .await
         .map_err(|e| format!("Unable to connect to local address {local_tcp_addr}: {e}"))?;
+    let _ = stream.set_nodelay(true);
     let io = TokioIo::new(stream);
 
     let (mut sender, conn) = client_http1::Builder::new()
         .preserve_header_case(true)
+        .max_buf_size(256 * 1024)
+        .writev(true)
         .handshake(io)
         .await
         .map_err(|e| format!("HTTP handshake with local failed: {e}"))?;
