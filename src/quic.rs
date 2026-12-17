@@ -1,8 +1,34 @@
+use s2n_quic::provider::{io, limits};
 use s2n_quic::{client::Connect, Client, Connection, Server};
-use std::{error::Error, net::SocketAddr};
+use std::{error::Error, net::SocketAddr, time::Duration};
 use tokio::net::lookup_host;
 
 use crate::errors::GenericError;
+
+fn tuned_limits() -> Result<limits::Limits, Box<dyn Error + Send + Sync + 'static>> {
+    let lim = limits::Limits::new()
+        .with_max_open_local_bidirectional_streams(10_000)?
+        .with_max_open_remote_bidirectional_streams(10_000)?
+        .with_data_window(32 * 1024 * 1024)?
+        .with_bidirectional_local_data_window(16 * 1024 * 1024)?
+        .with_bidirectional_remote_data_window(16 * 1024 * 1024)?
+        .with_max_send_buffer_size(16 * 1024 * 1024)?
+        .with_max_ack_delay(Duration::from_millis(5))?
+        .with_initial_round_trip_time(Duration::from_millis(10))?;
+    Ok(lim)
+}
+
+fn tuned_io(addr: SocketAddr) -> Result<io::tokio::Provider, Box<dyn Error + Send + Sync + 'static>> {
+    let provider = io::tokio::Builder::default()
+        .with_receive_address(addr)?
+        .with_send_buffer_size(4 * 1024 * 1024)?
+        .with_recv_buffer_size(4 * 1024 * 1024)?
+        .with_internal_send_buffer_size(1024 * 1024)?
+        .with_internal_recv_buffer_size(1024 * 1024)?
+        .with_max_mtu(9000)?
+        .build()?;
+    Ok(provider)
+}
 
 pub async fn new_quic_server(
     server_address: SocketAddr,
@@ -10,8 +36,9 @@ pub async fn new_quic_server(
     tls_key: &str,
 ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
     let server = Server::builder()
-        .with_io(server_address)?
+        .with_io(tuned_io(server_address)?)?
         .with_tls((tls_cert, tls_key))?
+        .with_limits(tuned_limits()?)?
         .start()?;
 
     Ok(server)
@@ -24,9 +51,15 @@ pub async fn new_quic_connection(
     tls_cert: &str,
     server_name: &str,
 ) -> Result<Connection, Box<dyn Error + Send + Sync + 'static>> {
+    let bind_addr: SocketAddr = if remote_addr.is_ipv6() {
+        "[::]:0".parse()?
+    } else {
+        "0.0.0.0:0".parse()?
+    };
     let quic_client = Client::builder()
         .with_tls(tls_cert)?
-        .with_io("0.0.0.0:0")?
+        .with_io(tuned_io(bind_addr)?)?
+        .with_limits(tuned_limits()?)?
         .start()?;
 
     let connection = Connect::new(remote_addr).with_server_name(server_name);
