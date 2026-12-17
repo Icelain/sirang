@@ -210,6 +210,7 @@ async fn handle_single_tunnel(
     buffer_size: usize,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     let mut tcp_stream = TcpStream::connect(tcp_addr).await?;
+    let _ = tcp_stream.set_nodelay(true);
 
     tokio::io::copy_bidirectional_with_sizes(
         &mut tcp_stream,
@@ -314,6 +315,7 @@ async fn send_to_local(
     let stream = TcpStream::connect(local_tcp_addr)
         .await
         .map_err(|e| format!("Unable to connect to local address {local_tcp_addr}: {e}"))?;
+    let _ = stream.set_nodelay(true);
     let io = TokioIo::new(stream);
 
     let (mut sender, conn) = client_http1::Builder::new()

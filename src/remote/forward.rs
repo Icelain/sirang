@@ -96,7 +96,10 @@ async fn handle_stream(
     }
 
     let mut tcp_stream = match TcpStream::connect(tcp_forward_addr).await {
-        Ok(stream) => stream,
+        Ok(stream) => {
+            let _ = stream.set_nodelay(true);
+            stream
+        }
         Err(e) => {
             log::warn!("Error connecting to the remote TCP address {tcp_forward_addr}: {e}");
             return;
