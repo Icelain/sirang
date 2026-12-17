@@ -6,7 +6,7 @@ use crate::{
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
@@ -236,8 +236,12 @@ async fn handle_http_tunnel(
     });
 
     if let Err(e) = server_http1::Builder::new()
+        .keep_alive(true)
         .preserve_header_case(true)
         .title_case_headers(false)
+        .max_buf_size(256 * 1024)
+        .writev(true)
+        .pipeline_flush(true)
         .serve_connection(io, service)
         .await
     {
@@ -252,14 +256,20 @@ async fn proxy_http(
     local_tcp_addr: SocketAddr,
     print_requests: bool,
 ) -> Result<Response<Full<Bytes>>, std::io::Error> {
-    let method = req.method().clone();
-    let uri = req.uri().clone();
+    let log_meta = if log::log_enabled!(log::Level::Info) {
+        Some((req.method().clone(), req.uri().clone()))
+    } else {
+        None
+    };
     let (parts, body) = req.into_parts();
-    let body_bytes = body
-        .collect()
-        .await
-        .map_err(|e| std::io::Error::other(format!("Failed to read request body: {e}")))?
-        .to_bytes();
+    let body_bytes = if body.is_end_stream() {
+        Bytes::new()
+    } else {
+        body.collect()
+            .await
+            .map_err(|e| std::io::Error::other(format!("Failed to read request body: {e}")))?
+            .to_bytes()
+    };
 
     if print_requests {
         display_http_request(&parts, &body_bytes);
@@ -271,19 +281,25 @@ async fn proxy_http(
         .map_err(std::io::Error::other)?;
 
     let (res_parts, res_body) = response.into_parts();
-    let res_bytes = res_body
-        .collect()
-        .await
-        .map_err(|e| std::io::Error::other(format!("Failed to read response body: {e}")))?
-        .to_bytes();
+    let res_bytes = if res_body.is_end_stream() {
+        Bytes::new()
+    } else {
+        res_body
+            .collect()
+            .await
+            .map_err(|e| std::io::Error::other(format!("Failed to read response body: {e}")))?
+            .to_bytes()
+    };
 
-    log::info!(
-        "HTTP {} {} -> {} ({} bytes)",
-        method,
-        uri,
-        res_parts.status,
-        res_bytes.len()
-    );
+    if let Some((method, uri)) = log_meta {
+        log::info!(
+            "HTTP {} {} -> {} ({} bytes)",
+            method,
+            uri,
+            res_parts.status,
+            res_bytes.len()
+        );
+    }
 
     Ok(Response::from_parts(res_parts, Full::new(res_bytes)))
 }
@@ -318,6 +334,8 @@ async fn send_to_local(
 
     let (mut sender, conn) = client_http1::Builder::new()
         .preserve_header_case(true)
+        .max_buf_size(256 * 1024)
+        .writev(true)
         .handshake(io)
         .await
         .map_err(|e| format!("HTTP handshake with local failed: {e}"))?;
