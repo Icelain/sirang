@@ -4,7 +4,7 @@ use super::metrics::{self, Metrics};
 use crate::{cert, common::proto, errors::GenericError, quic};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper::client::conn::http1 as client_http1;
 use hyper::header::{HeaderValue, CONNECTION, HOST, VIA};
 use hyper::server::conn::http1 as server_http1;
@@ -314,10 +314,14 @@ async fn serve_http_proxy(
                 let metrics = metrics.clone();
                 async move { proxy_request(req, groups, metrics).await }
             });
-            // Preserve header case and use proper HTTP/1 framing on the public edge.
+            // Preserve header case and use tuned HTTP/1 framing on the public edge.
             if let Err(e) = server_http1::Builder::new()
+                .keep_alive(true)
                 .preserve_header_case(true)
                 .title_case_headers(false)
+                .max_buf_size(256 * 1024)
+                .writev(true)
+                .pipeline_flush(true)
                 .serve_connection(io, svc)
                 .await
             {
@@ -325,6 +329,22 @@ async fn serve_http_proxy(
             }
         });
     }
+}
+
+#[inline]
+fn content_length_header(len: usize) -> HeaderValue {
+    let mut buf = [0u8; 20];
+    let mut n = len;
+    let mut i = buf.len();
+    if n == 0 {
+        return HeaderValue::from_static("0");
+    }
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    HeaderValue::from_bytes(&buf[i..]).unwrap()
 }
 
 /// Proxy an inbound HTTP/1 request onto a tunnel client using framed HTTP/1 over QUIC.
@@ -336,18 +356,22 @@ async fn proxy_request(
     let _inflight = metrics.track_inflight();
     let start = Instant::now();
 
-    let host_raw = req
+    // Clone the refcounted HeaderValue (zero heap copy) so we can borrow host_key
+    // across `req.into_parts()`.
+    let host_hdr = req
         .headers()
         .get("x-forwarded-host")
+        .or_else(|| req.headers().get(HOST))
+        .cloned();
+    let host_key = host_hdr
+        .as_ref()
         .and_then(|v| v.to_str().ok())
-        .or_else(|| req.headers().get(HOST).and_then(|v| v.to_str().ok()))
+        .map(strip_host_port)
         .unwrap_or("");
 
-    let host_key = strip_host_port(host_raw).to_string();
-
-    let Some(group) = groups.resolve_group(&host_key) else {
+    let Some(group) = groups.resolve_group(host_key) else {
         log::debug!(target: "sirang::proxy", "unknown host host={host_key}");
-        metrics.proxy_request(&host_key, "_", 502, start.elapsed());
+        metrics.proxy_request(host_key, "_", 502, start.elapsed());
         return Ok(framed_error(
             StatusCode::BAD_GATEWAY,
             b"bad gateway: unknown host",
@@ -356,23 +380,32 @@ async fn proxy_request(
 
     let Some(client) = groups.next_client(group) else {
         log::debug!(target: "sirang::proxy", "no clients group={group} host={host_key}");
-        metrics.proxy_request(&host_key, group, 502, start.elapsed());
+        metrics.proxy_request(host_key, group, 502, start.elapsed());
         return Ok(framed_error(
             StatusCode::BAD_GATEWAY,
             b"bad gateway: no tunnel clients",
         ));
     };
 
-    let method = req.method().clone();
-    let uri = req.uri().clone();
+    let log_proxy = log::log_enabled!(target: "sirang::proxy", log::Level::Info);
+    let is_head = *req.method() == hyper::Method::HEAD;
+    let log_meta = if log_proxy {
+        Some((req.method().clone(), req.uri().clone()))
+    } else {
+        None
+    };
     let (mut parts, body) = req.into_parts();
 
-    // Collect body so we can set a definitive Content-Length (correct HTTP framing).
-    let body_bytes = match body.collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) => {
-            metrics.proxy_error();
-            return Err(std::io::Error::other(e));
+    // Fast path for bodyless requests (GET/HEAD/DELETE): skip `body.collect().await`.
+    let body_bytes = if body.is_end_stream() {
+        Bytes::new()
+    } else {
+        match body.collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => {
+                metrics.proxy_error();
+                return Err(std::io::Error::other(e));
+            }
         }
     };
 
@@ -384,10 +417,9 @@ async fn proxy_request(
     // Ensure Content-Length matches framed body when present.
     parts.headers.remove(hyper::header::TRANSFER_ENCODING);
     if !body_bytes.is_empty() {
-        parts.headers.insert(
-            hyper::header::CONTENT_LENGTH,
-            HeaderValue::from_str(&body_bytes.len().to_string()).unwrap(),
-        );
+        parts
+            .headers
+            .insert(hyper::header::CONTENT_LENGTH, content_length_header(body_bytes.len()));
     } else {
         parts.headers.remove(hyper::header::CONTENT_LENGTH);
     }
@@ -439,6 +471,8 @@ async fn proxy_request(
         let io = TokioIo::new(quic_stream);
         let (mut sender, conn) = match client_http1::Builder::new()
             .preserve_header_case(true)
+            .max_buf_size(256 * 1024)
+            .writev(true)
             .handshake(io)
             .await
         {
@@ -446,7 +480,7 @@ async fn proxy_request(
             Err(e) => {
                 log::warn!(target: "sirang::proxy", "HTTP framing handshake failed: {e}");
                 metrics.proxy_error();
-                metrics.proxy_request(&host_key, &group, 502, start.elapsed());
+                metrics.proxy_request(host_key, group, 502, start.elapsed());
                 return Ok(framed_error(
                     StatusCode::BAD_GATEWAY,
                     b"bad gateway: framing error",
@@ -462,7 +496,7 @@ async fn proxy_request(
             Err(e) => {
                 log::warn!(target: "sirang::proxy", "send_request failed: {e}");
                 metrics.proxy_error();
-                metrics.proxy_request(&host_key, &group, 502, start.elapsed());
+                metrics.proxy_request(host_key, group, 502, start.elapsed());
                 return Ok(framed_error(
                     StatusCode::BAD_GATEWAY,
                     b"bad gateway: upstream error",
@@ -474,11 +508,15 @@ async fn proxy_request(
 
     let status = response.status();
     let (mut res_parts, res_body) = response.into_parts();
-    let res_bytes = match res_body.collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) => {
-            metrics.proxy_error();
-            return Err(std::io::Error::other(e));
+    let res_bytes = if res_body.is_end_stream() {
+        Bytes::new()
+    } else {
+        match res_body.collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(e) => {
+                metrics.proxy_error();
+                return Err(std::io::Error::other(e));
+            }
         }
     };
 
@@ -489,12 +527,11 @@ async fn proxy_request(
     let body_forbidden = status.is_informational()
         || status == StatusCode::NO_CONTENT
         || status == StatusCode::NOT_MODIFIED
-        || method == hyper::Method::HEAD;
+        || is_head;
     if !body_forbidden {
-        res_parts.headers.insert(
-            hyper::header::CONTENT_LENGTH,
-            HeaderValue::from_str(&res_bytes.len().to_string()).unwrap(),
-        );
+        res_parts
+            .headers
+            .insert(hyper::header::CONTENT_LENGTH, content_length_header(res_bytes.len()));
     } else {
         res_parts.headers.remove(hyper::header::CONTENT_LENGTH);
     }
@@ -503,14 +540,16 @@ async fn proxy_request(
         .append(VIA, HeaderValue::from_static("1.1 sirang"));
 
     let elapsed = start.elapsed();
-    metrics.proxy_request(&host_key, &group, status.as_u16(), elapsed);
-    log::info!(
-        target: "sirang::proxy",
-        "{method} {uri} host={host_key} group={group} status={} bytes={} latency_ms={:.2}",
-        status.as_u16(),
-        res_bytes.len(),
-        elapsed.as_secs_f64() * 1000.0
-    );
+    metrics.proxy_request(host_key, &group, status.as_u16(), elapsed);
+    if let Some((method, uri)) = log_meta {
+        log::info!(
+            target: "sirang::proxy",
+            "{method} {uri} host={host_key} group={group} status={} bytes={} latency_ms={:.2}",
+            status.as_u16(),
+            res_bytes.len(),
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
 
     Ok(Response::from_parts(res_parts, Full::new(res_bytes)))
 }
@@ -526,9 +565,21 @@ fn framed_error(status: StatusCode, body: &'static [u8]) -> Response<Full<Bytes>
         .unwrap()
 }
 
+#[inline]
 fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
+    // Only parse Connection header tokens if a Connection header is actually present.
+    if let Some(conn) = headers.remove(CONNECTION) {
+        if let Ok(conn_str) = conn.to_str() {
+            for name in conn_str.split(',') {
+                let name = name.trim();
+                if !name.is_empty() {
+                    headers.remove(name);
+                }
+            }
+        }
+    }
+    // Fast-path skip static hop-by-hop probes when map is tiny or check directly.
     const HOP: &[&str] = &[
-        "connection",
         "keep-alive",
         "proxy-authenticate",
         "proxy-authorization",
@@ -538,21 +589,8 @@ fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
         "upgrade",
         "proxy-connection",
     ];
-    // Remove headers listed in Connection and known hop-by-hop names.
-    let mut extra = Vec::new();
-    if let Some(conn) = headers.get(CONNECTION).and_then(|v| v.to_str().ok()) {
-        for name in conn.split(',') {
-            let name = name.trim();
-            if !name.is_empty() {
-                extra.push(name.to_string());
-            }
-        }
-    }
     for name in HOP {
         headers.remove(*name);
-    }
-    for name in extra {
-        headers.remove(name);
     }
 }
 
