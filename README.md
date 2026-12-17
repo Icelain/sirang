@@ -161,7 +161,7 @@ Both `forward` and `reverse` accept these **global** flags anywhere on the comma
 | Flag | Description |
 |------|-------------|
 | `--debug` / `-d` | Enable debug/trace logging |
-| `--buffersize` / `-b` | Copy buffer size in bytes for raw TCP tunnels (must be > 0; default 32 KiB; ignored in HTTP mode) |
+| `--buffersize` / `-b` | Copy buffer size in bytes for raw TCP tunnels (must be > 0; default 128 KiB; ignored in HTTP mode) |
 
 ```bash
 sirang forward --debug local -r tunnel.example.com:4433

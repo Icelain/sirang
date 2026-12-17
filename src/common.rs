@@ -1,4 +1,4 @@
-pub const DEFAULT_BUFSIZE: usize = 1024 * 32;
+pub const DEFAULT_BUFSIZE: usize = 1024 * 128;
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum TunnelType {
@@ -355,7 +355,7 @@ pub mod proto {
 
         #[test]
         fn test_defaults() {
-            assert_eq!(DEFAULT_BUFSIZE, 1024 * 32);
+            assert_eq!(DEFAULT_BUFSIZE, 1024 * 128);
             assert_eq!(TunnelType::Forward, TunnelType::Forward);
             assert_ne!(TunnelType::Forward, TunnelType::Reverse);
         }

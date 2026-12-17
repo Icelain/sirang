@@ -1,33 +1,66 @@
 //! Lightweight Prometheus-text metrics for the reverse remote instance.
+//!
+//! Hot-path proxy updates use shared `RwLock::read()` lookups with zero heap
+//! allocations and `AtomicU64` counters so concurrent requests never contend on
+//! a global mutex.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
-/// Snapshot-friendly counters / gauges for observability.
+/// Per-(host, group) proxy counters updated via atomics under a read lock.
+struct HostGroupStats {
+    latency_count: AtomicU64,
+    latency_nanos: AtomicU64,
+    /// Direct O(1) lock-free slots for standard HTTP status codes 0..600.
+    status_counts: Box<[AtomicU64; 600]>,
+}
+
+impl HostGroupStats {
+    fn new() -> Self {
+        let v: Vec<AtomicU64> = (0..600).map(|_| AtomicU64::new(0)).collect();
+        let boxed: Box<[AtomicU64; 600]> = v.into_boxed_slice().try_into().ok().unwrap();
+        Self {
+            latency_count: AtomicU64::new(0),
+            latency_nanos: AtomicU64::new(0),
+            status_counts: boxed,
+        }
+    }
+
+    #[inline]
+    fn record(&self, status: u16, elapsed: std::time::Duration) {
+        if (status as usize) < self.status_counts.len() {
+            self.status_counts[status as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        self.latency_count.fetch_add(1, Ordering::Relaxed);
+        self.latency_nanos
+            .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Cold-path registration & active-client maps.
 #[derive(Default)]
-struct Inner {
+struct RegistrationInner {
     /// (group, result) -> count  result = ok|unauthorized|not_found|error
     registrations: HashMap<(String, String), u64>,
     /// group -> active clients
     active_clients: HashMap<String, i64>,
-    /// (host, group, status) -> count
-    proxy_requests: HashMap<(String, String, u16), u64>,
-    /// (host, group) -> (count, total_secs)
-    proxy_latency: HashMap<(String, String), (u64, f64)>,
-    /// total accepted QUIC connections
-    quic_accepts: u64,
-    /// HTTP requests that failed before a status (framing/proxy errors)
-    proxy_errors: u64,
+}
+
+struct MetricsInner {
+    reg: Mutex<RegistrationInner>,
+    /// host -> group -> atomic stats (zero-alloc read-lock hot path)
+    proxy: RwLock<HashMap<String, HashMap<String, Arc<HostGroupStats>>>>,
+    quic_accepts: AtomicU64,
+    proxy_errors: AtomicU64,
+    requests_inflight: Arc<AtomicI64>,
+    started: Instant,
 }
 
 #[derive(Clone)]
 pub struct Metrics {
-    inner: Arc<Mutex<Inner>>,
-    started: Arc<Instant>,
-    /// Currently in-flight HTTP proxy requests.
-    requests_inflight: Arc<AtomicI64>,
+    inner: Arc<MetricsInner>,
 }
 
 /// RAII guard that increments `sirang_proxy_requests_inflight` on creation and
@@ -51,42 +84,49 @@ impl Default for Metrics {
 impl Metrics {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(Inner::default())),
-            started: Arc::new(Instant::now()),
-            requests_inflight: Arc::new(AtomicI64::new(0)),
+            inner: Arc::new(MetricsInner {
+                reg: Mutex::new(RegistrationInner::default()),
+                proxy: RwLock::new(HashMap::new()),
+                quic_accepts: AtomicU64::new(0),
+                proxy_errors: AtomicU64::new(0),
+                requests_inflight: Arc::new(AtomicI64::new(0)),
+                started: Instant::now(),
+            }),
         }
     }
 
+    #[inline]
     pub fn track_inflight(&self) -> InflightGuard {
-        self.requests_inflight.fetch_add(1, Ordering::Relaxed);
+        self.inner.requests_inflight.fetch_add(1, Ordering::Relaxed);
         InflightGuard {
-            counter: self.requests_inflight.clone(),
+            counter: self.inner.requests_inflight.clone(),
         }
     }
 
+    #[inline]
     pub fn quic_accepted(&self) {
-        let mut g = self.inner.lock().unwrap();
-        g.quic_accepts += 1;
+        self.inner.quic_accepts.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn registration(&self, group: &str, result: &str) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.reg.lock().unwrap();
         *g.registrations
             .entry((group.to_string(), result.to_string()))
             .or_insert(0) += 1;
     }
 
     pub fn client_registered(&self, group: &str) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.reg.lock().unwrap();
         *g.active_clients.entry(group.to_string()).or_insert(0) += 1;
     }
 
     pub fn client_unregistered(&self, group: &str) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.reg.lock().unwrap();
         let e = g.active_clients.entry(group.to_string()).or_insert(0);
         *e = (*e - 1).max(0);
     }
 
+    #[inline]
     pub fn proxy_request(
         &self,
         host: &str,
@@ -94,26 +134,32 @@ impl Metrics {
         status: u16,
         elapsed: std::time::Duration,
     ) {
-        let mut g = self.inner.lock().unwrap();
-        *g.proxy_requests
-            .entry((host.to_string(), group.to_string(), status))
-            .or_insert(0) += 1;
-        let slot = g
-            .proxy_latency
-            .entry((host.to_string(), group.to_string()))
-            .or_insert((0, 0.0));
-        slot.0 += 1;
-        slot.1 += elapsed.as_secs_f64();
+        // Fast path: shared read lock + zero allocations + atomic increments.
+        {
+            let map = self.inner.proxy.read().unwrap();
+            if let Some(stats) = map.get(host).and_then(|g| g.get(group)) {
+                stats.record(status, elapsed);
+                return;
+            }
+        }
+
+        // Cold path: first time seeing this (host, group) pair.
+        let mut map = self.inner.proxy.write().unwrap();
+        let stats = map
+            .entry(host.to_string())
+            .or_default()
+            .entry(group.to_string())
+            .or_insert_with(|| Arc::new(HostGroupStats::new()));
+        stats.record(status, elapsed);
     }
 
+    #[inline]
     pub fn proxy_error(&self) {
-        let mut g = self.inner.lock().unwrap();
-        g.proxy_errors += 1;
+        self.inner.proxy_errors.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Render Prometheus text exposition format.
     pub fn render_prometheus(&self) -> String {
-        let g = self.inner.lock().unwrap();
         let mut out = String::new();
 
         out.push_str("# HELP sirang_up Sirang remote process is up\n");
@@ -124,87 +170,105 @@ impl Metrics {
         out.push_str("# TYPE sirang_uptime_seconds gauge\n");
         out.push_str(&format!(
             "sirang_uptime_seconds {}\n",
-            self.started.elapsed().as_secs_f64()
+            self.inner.started.elapsed().as_secs_f64()
         ));
 
-        out.push_str(
-            "# HELP sirang_quic_connections_accepted_total QUIC connections accepted\n",
-        );
+        out.push_str("# HELP sirang_quic_connections_accepted_total QUIC connections accepted\n");
         out.push_str("# TYPE sirang_quic_connections_accepted_total counter\n");
         out.push_str(&format!(
             "sirang_quic_connections_accepted_total {}\n",
-            g.quic_accepts
+            self.inner.quic_accepts.load(Ordering::Relaxed)
         ));
 
-        out.push_str(
-            "# HELP sirang_tunnel_group_registrations_total Tunnel group registration attempts\n",
-        );
-        out.push_str("# TYPE sirang_tunnel_group_registrations_total counter\n");
-        let mut regs: Vec<_> = g.registrations.iter().collect();
-        regs.sort_by(|a, b| a.0.cmp(b.0));
-        for ((group, result), n) in regs {
-            out.push_str(&format!(
-                "sirang_tunnel_group_registrations_total{{group=\"{}\",result=\"{}\"}} {}\n",
-                escape(group),
-                escape(result),
-                n
-            ));
+        {
+            let g = self.inner.reg.lock().unwrap();
+            out.push_str(
+                "# HELP sirang_tunnel_group_registrations_total Tunnel group registration attempts\n",
+            );
+            out.push_str("# TYPE sirang_tunnel_group_registrations_total counter\n");
+            let mut regs: Vec<_> = g.registrations.iter().collect();
+            regs.sort_by(|a, b| a.0.cmp(b.0));
+            for ((group, result), n) in regs {
+                out.push_str(&format!(
+                    "sirang_tunnel_group_registrations_total{{group=\"{}\",result=\"{}\"}} {}\n",
+                    escape(group),
+                    escape(result),
+                    n
+                ));
+            }
+
+            out.push_str(
+                "# HELP sirang_tunnel_group_active_clients Active registered clients per group\n",
+            );
+            out.push_str("# TYPE sirang_tunnel_group_active_clients gauge\n");
+            let mut clients: Vec<_> = g.active_clients.iter().collect();
+            clients.sort_by(|a, b| a.0.cmp(b.0));
+            for (group, n) in clients {
+                out.push_str(&format!(
+                    "sirang_tunnel_group_active_clients{{group=\"{}\"}} {}\n",
+                    escape(group),
+                    n
+                ));
+            }
         }
 
-        out.push_str(
-            "# HELP sirang_tunnel_group_active_clients Active registered clients per group\n",
-        );
-        out.push_str("# TYPE sirang_tunnel_group_active_clients gauge\n");
-        let mut clients: Vec<_> = g.active_clients.iter().collect();
-        clients.sort_by(|a, b| a.0.cmp(b.0));
-        for (group, n) in clients {
-            out.push_str(&format!(
-                "sirang_tunnel_group_active_clients{{group=\"{}\"}} {}\n",
-                escape(group),
-                n
-            ));
-        }
+        {
+            let proxy = self.inner.proxy.read().unwrap();
+            let mut pairs: Vec<(&str, &str, &Arc<HostGroupStats>)> = Vec::new();
+            for (host, groups) in proxy.iter() {
+                for (group, stats) in groups.iter() {
+                    pairs.push((host.as_str(), group.as_str(), stats));
+                }
+            }
+            pairs.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
 
-        out.push_str(
-            "# HELP sirang_proxy_requests_total Proxied HTTP requests by host, group, status\n",
-        );
-        out.push_str("# TYPE sirang_proxy_requests_total counter\n");
-        let mut reqs: Vec<_> = g.proxy_requests.iter().collect();
-        reqs.sort_by(|a, b| a.0.cmp(b.0));
-        for ((host, group, status), n) in reqs {
-            out.push_str(&format!(
-                "sirang_proxy_requests_total{{host=\"{}\",group=\"{}\",status=\"{}\"}} {}\n",
-                escape(host),
-                escape(group),
-                status,
-                n
-            ));
-        }
+            out.push_str(
+                "# HELP sirang_proxy_requests_total Proxied HTTP requests by host, group, status\n",
+            );
+            out.push_str("# TYPE sirang_proxy_requests_total counter\n");
+            for (host, group, stats) in &pairs {
+                for (status, counter) in stats.status_counts.iter().enumerate() {
+                    let n = counter.load(Ordering::Relaxed);
+                    if n > 0 {
+                        out.push_str(&format!(
+                            "sirang_proxy_requests_total{{host=\"{}\",group=\"{}\",status=\"{}\"}} {}\n",
+                            escape(host),
+                            escape(group),
+                            status,
+                            n
+                        ));
+                    }
+                }
+            }
 
-        out.push_str(
-            "# HELP sirang_proxy_request_duration_seconds Proxy request latency in seconds\n",
-        );
-        out.push_str("# TYPE sirang_proxy_request_duration_seconds summary\n");
-        let mut latency: Vec<_> = g.proxy_latency.iter().collect();
-        latency.sort_by(|a, b| a.0.cmp(b.0));
-        for ((host, group), (count, secs)) in latency {
-            out.push_str(&format!(
-                "sirang_proxy_request_duration_seconds_sum{{host=\"{}\",group=\"{}\"}} {}\n",
-                escape(host),
-                escape(group),
-                secs
-            ));
-            out.push_str(&format!(
-                "sirang_proxy_request_duration_seconds_count{{host=\"{}\",group=\"{}\"}} {}\n",
-                escape(host),
-                escape(group),
-                count
-            ));
+            out.push_str(
+                "# HELP sirang_proxy_request_duration_seconds Proxy request latency in seconds\n",
+            );
+            out.push_str("# TYPE sirang_proxy_request_duration_seconds summary\n");
+            for (host, group, stats) in &pairs {
+                let count = stats.latency_count.load(Ordering::Relaxed);
+                let secs = stats.latency_nanos.load(Ordering::Relaxed) as f64 / 1e9;
+                out.push_str(&format!(
+                    "sirang_proxy_request_duration_seconds_sum{{host=\"{}\",group=\"{}\"}} {}\n",
+                    escape(host),
+                    escape(group),
+                    secs
+                ));
+                out.push_str(&format!(
+                    "sirang_proxy_request_duration_seconds_count{{host=\"{}\",group=\"{}\"}} {}\n",
+                    escape(host),
+                    escape(group),
+                    count
+                ));
+            }
         }
 
         out.push_str("# HELP sirang_proxy_errors_total Proxy/framing errors\n");
         out.push_str("# TYPE sirang_proxy_errors_total counter\n");
-        out.push_str(&format!("sirang_proxy_errors_total {}\n", g.proxy_errors));
+        out.push_str(&format!(
+            "sirang_proxy_errors_total {}\n",
+            self.inner.proxy_errors.load(Ordering::Relaxed)
+        ));
 
         out.push_str(
             "# HELP sirang_proxy_requests_inflight Currently in-flight HTTP proxy requests\n",
@@ -212,7 +276,7 @@ impl Metrics {
         out.push_str("# TYPE sirang_proxy_requests_inflight gauge\n");
         out.push_str(&format!(
             "sirang_proxy_requests_inflight {}\n",
-            self.requests_inflight.load(Ordering::Relaxed)
+            self.inner.requests_inflight.load(Ordering::Relaxed)
         ));
 
         out
