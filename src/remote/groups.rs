@@ -5,6 +5,9 @@
 
 use crate::common::proto;
 use base64::Engine;
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::client::conn::http1 as client_http1;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -12,8 +15,45 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+const MAX_IDLE_TUNNEL_STREAMS: usize = 128;
+
+/// A registered local client connection with an idle pool of keep-alive HTTP/1 QUIC streams.
+pub struct TunnelClient {
+    pub conn: Mutex<s2n_quic::Connection>,
+    idle_http: std::sync::Mutex<Vec<client_http1::SendRequest<Full<Bytes>>>>,
+}
+
+impl TunnelClient {
+    pub fn new(conn: s2n_quic::Connection) -> Self {
+        Self {
+            conn: Mutex::new(conn),
+            idle_http: std::sync::Mutex::new(Vec::with_capacity(32)),
+        }
+    }
+
+    pub fn take_http_sender(&self) -> Option<client_http1::SendRequest<Full<Bytes>>> {
+        let mut pool = self.idle_http.lock().unwrap();
+        while let Some(sender) = pool.pop() {
+            if !sender.is_closed() {
+                return Some(sender);
+            }
+        }
+        None
+    }
+
+    pub fn put_http_sender(&self, sender: client_http1::SendRequest<Full<Bytes>>) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut pool = self.idle_http.lock().unwrap();
+        if pool.len() < MAX_IDLE_TUNNEL_STREAMS {
+            pool.push(sender);
+        }
+    }
+}
+
 /// A registered local client connection (shared for concurrent stream opens).
-pub type SharedConnection = Arc<Mutex<s2n_quic::Connection>>;
+pub type SharedConnection = Arc<TunnelClient>;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GroupsFile {
