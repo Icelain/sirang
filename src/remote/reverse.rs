@@ -301,6 +301,7 @@ async fn serve_http_proxy(
                 return Ok(());
             }
         };
+        let _ = stream.set_nodelay(true);
         let groups = groups.clone();
         let metrics = metrics.clone();
         tokio::spawn(async move {
@@ -699,6 +700,7 @@ async fn handle_tcp_connections(
             },
         };
 
+        let _ = tcp_stream.set_nodelay(true);
         log::info!("Stream received from {tcp_addr}");
         spawn_stream_handler(quic_conn, tcp_stream, buffer_size).await?;
     }

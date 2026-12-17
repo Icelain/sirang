@@ -43,6 +43,7 @@ async fn handle_incoming_connections(
                 break;
             }
         };
+        let _ = tcp_stream.set_nodelay(true);
         let quic_bidirectional_stream = quic_conn.open_bidirectional_stream().await?;
         spawn_connection_handler(tcp_stream, quic_bidirectional_stream, buffer_size);
     }
