@@ -7,20 +7,64 @@ use crate::common::proto;
 use base64::Engine;
 use bytes::Bytes;
 use http_body_util::Full;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::client::conn::http1 as client_http1;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
 
 const MAX_IDLE_TUNNEL_STREAMS: usize = 128;
+
+/// Zero-allocation hybrid HTTP body supporting both buffered small payloads
+/// and streamed large/chunked bodies.
+pub enum TunnelBody {
+    Full(Full<Bytes>),
+    Incoming(Incoming),
+}
+
+impl Body for TunnelBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            TunnelBody::Full(inner) => Pin::new(inner)
+                .poll_frame(cx)
+                .map_err(|never| match never {}),
+            TunnelBody::Incoming(inner) => Pin::new(inner).poll_frame(cx),
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        match self {
+            TunnelBody::Full(inner) => inner.is_end_stream(),
+            TunnelBody::Incoming(inner) => inner.is_end_stream(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            TunnelBody::Full(inner) => inner.size_hint(),
+            TunnelBody::Incoming(inner) => inner.size_hint(),
+        }
+    }
+}
 
 /// A registered local client connection with a lock-free QUIC handle and an
 /// idle pool of keep-alive HTTP/1 QUIC streams.
 pub struct TunnelClient {
     pub handle: s2n_quic::connection::Handle,
-    idle_http: std::sync::Mutex<Vec<client_http1::SendRequest<Full<Bytes>>>>,
+    idle_http: std::sync::Mutex<Vec<client_http1::SendRequest<TunnelBody>>>,
 }
 
 impl TunnelClient {
@@ -31,7 +75,7 @@ impl TunnelClient {
         }
     }
 
-    pub fn take_http_sender(&self) -> Option<client_http1::SendRequest<Full<Bytes>>> {
+    pub fn take_http_sender(&self) -> Option<client_http1::SendRequest<TunnelBody>> {
         let mut pool = self.idle_http.lock().unwrap();
         while let Some(sender) = pool.pop() {
             if !sender.is_closed() {
@@ -41,7 +85,7 @@ impl TunnelClient {
         None
     }
 
-    pub fn put_http_sender(&self, sender: client_http1::SendRequest<Full<Bytes>>) {
+    pub fn put_http_sender(&self, sender: client_http1::SendRequest<TunnelBody>) {
         if sender.is_closed() {
             return;
         }

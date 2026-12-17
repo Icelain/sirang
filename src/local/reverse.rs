@@ -6,7 +6,9 @@ use crate::{
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Body, Incoming};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
@@ -19,10 +21,11 @@ use std::sync::{Arc, Mutex};
 use tokio::net::TcpStream;
 
 const MAX_IDLE_LOCAL_CONNS: usize = 128;
+const INLINE_BODY_MAX_BYTES: u64 = 256 * 1024;
 
 struct LocalHttpPool {
     addr: SocketAddr,
-    idle: Mutex<Vec<client_http1::SendRequest<Full<Bytes>>>>,
+    idle: Mutex<Vec<client_http1::SendRequest<LocalBody>>>,
 }
 
 impl LocalHttpPool {
@@ -33,7 +36,7 @@ impl LocalHttpPool {
         }
     }
 
-    fn take(&self) -> Option<client_http1::SendRequest<Full<Bytes>>> {
+    fn take(&self) -> Option<client_http1::SendRequest<LocalBody>> {
         let mut pool = self.idle.lock().unwrap();
         while let Some(sender) = pool.pop() {
             if !sender.is_closed() {
@@ -43,7 +46,7 @@ impl LocalHttpPool {
         None
     }
 
-    fn put(&self, sender: client_http1::SendRequest<Full<Bytes>>) {
+    fn put(&self, sender: client_http1::SendRequest<LocalBody>) {
         if sender.is_closed() {
             return;
         }
@@ -53,7 +56,7 @@ impl LocalHttpPool {
         }
     }
 
-    async fn connect(&self) -> Result<client_http1::SendRequest<Full<Bytes>>, String> {
+    async fn connect(&self) -> Result<client_http1::SendRequest<LocalBody>, String> {
         let stream = TcpStream::connect(self.addr)
             .await
             .map_err(|e| format!("Unable to connect to local address {}: {e}", self.addr))?;
@@ -318,49 +321,175 @@ async fn handle_http_tunnel(
     Ok(())
 }
 
+enum LocalBody {
+    Incoming(Incoming),
+    Full(Full<Bytes>),
+}
+
+impl Body for LocalBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            LocalBody::Incoming(inner) => Pin::new(inner).poll_frame(cx),
+            LocalBody::Full(inner) => Pin::new(inner)
+                .poll_frame(cx)
+                .map_err(|never| match never {}),
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        match self {
+            LocalBody::Incoming(inner) => inner.is_end_stream(),
+            LocalBody::Full(inner) => inner.is_end_stream(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            LocalBody::Incoming(inner) => inner.size_hint(),
+            LocalBody::Full(inner) => inner.size_hint(),
+        }
+    }
+}
+
+enum LocalRespBody {
+    Full(Full<Bytes>),
+    Streamed {
+        inner: Incoming,
+        sender: Option<client_http1::SendRequest<LocalBody>>,
+        pool: Arc<LocalHttpPool>,
+    },
+}
+
+impl Body for LocalRespBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            LocalRespBody::Full(inner) => Pin::new(inner)
+                .poll_frame(cx)
+                .map_err(|never| match never {}),
+            LocalRespBody::Streamed {
+                inner,
+                sender,
+                pool,
+            } => {
+                let poll = Pin::new(inner).poll_frame(cx);
+                if matches!(poll, Poll::Ready(None)) {
+                    if let Some(s) = sender.take() {
+                        pool.put(s);
+                    }
+                }
+                poll
+            }
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        match self {
+            LocalRespBody::Full(inner) => inner.is_end_stream(),
+            LocalRespBody::Streamed { inner, .. } => inner.is_end_stream(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            LocalRespBody::Full(inner) => inner.size_hint(),
+            LocalRespBody::Streamed { inner, .. } => inner.size_hint(),
+        }
+    }
+}
+
 async fn proxy_http(
     req: Request<Incoming>,
     http_pool: Arc<LocalHttpPool>,
     print_requests: bool,
-) -> Result<Response<Full<Bytes>>, std::io::Error> {
+) -> Result<Response<LocalRespBody>, std::io::Error> {
     let log_meta = if log::log_enabled!(log::Level::Info) {
         Some((req.method().clone(), req.uri().clone()))
     } else {
         None
     };
+
     let (parts, body) = req.into_parts();
-    let body_bytes = if body.is_end_stream() {
-        Bytes::new()
-    } else {
-        body.collect()
+    let outbound_body = if print_requests {
+        let body_bytes = if body.is_end_stream() {
+            Bytes::new()
+        } else {
+            body.collect()
+                .await
+                .map_err(|e| std::io::Error::other(format!("Failed to read request body: {e}")))?
+                .to_bytes()
+        };
+        display_http_request(&parts, &body_bytes);
+        LocalBody::Full(Full::new(body_bytes))
+    } else if body.is_end_stream() {
+        LocalBody::Full(Full::new(Bytes::new()))
+    } else if body
+        .size_hint()
+        .exact()
+        .is_some_and(|n| n <= INLINE_BODY_MAX_BYTES)
+    {
+        let body_bytes = body
+            .collect()
             .await
             .map_err(|e| std::io::Error::other(format!("Failed to read request body: {e}")))?
-            .to_bytes()
+            .to_bytes();
+        LocalBody::Full(Full::new(body_bytes))
+    } else {
+        LocalBody::Incoming(body)
     };
 
-    if print_requests {
-        display_http_request(&parts, &body_bytes);
-    }
-
-    let (sender, response) = send_to_local(parts, body_bytes, &http_pool)
+    let (sender, response) = send_to_local(Request::from_parts(parts, outbound_body), &http_pool)
         .await
         .map_err(std::io::Error::other)?;
 
     let (mut res_parts, res_body) = response.into_parts();
-    let res_bytes = if res_body.is_end_stream() {
-        Bytes::new()
-    } else {
-        res_body
-            .collect()
-            .await
-            .map_err(|e| std::io::Error::other(format!("Failed to read response body: {e}")))?
-            .to_bytes()
-    };
-
     // Keep the QUIC stream alive even if the local backend replied with Connection: close.
     res_parts.headers.remove(hyper::header::CONNECTION);
 
-    http_pool.put(sender);
+    let (res_len, out_body) = if res_body.is_end_stream() {
+        http_pool.put(sender);
+        (0usize, LocalRespBody::Full(Full::new(Bytes::new())))
+    } else if res_body
+        .size_hint()
+        .exact()
+        .is_some_and(|n| n <= INLINE_BODY_MAX_BYTES)
+    {
+        let res_bytes = res_body
+            .collect()
+            .await
+            .map_err(|e| std::io::Error::other(format!("Failed to read response body: {e}")))?
+            .to_bytes();
+        http_pool.put(sender);
+        let len = res_bytes.len();
+        (len, LocalRespBody::Full(Full::new(res_bytes)))
+    } else {
+        let len = res_body.size_hint().exact().unwrap_or(0) as usize;
+        (
+            len,
+            LocalRespBody::Streamed {
+                inner: res_body,
+                sender: Some(sender),
+                pool: http_pool,
+            },
+        )
+    };
 
     if let Some((method, uri)) = log_meta {
         log::info!(
@@ -368,11 +497,11 @@ async fn proxy_http(
             method,
             uri,
             res_parts.status,
-            res_bytes.len()
+            res_len
         );
     }
 
-    Ok(Response::from_parts(res_parts, Full::new(res_bytes)))
+    Ok(Response::from_parts(res_parts, out_body))
 }
 
 fn display_http_request(parts: &hyper::http::request::Parts, body: &Bytes) {
@@ -395,12 +524,9 @@ fn display_http_request(parts: &hyper::http::request::Parts, body: &Bytes) {
 }
 
 async fn send_to_local(
-    parts: hyper::http::request::Parts,
-    body_bytes: Bytes,
+    mut outbound: Request<LocalBody>,
     http_pool: &LocalHttpPool,
-) -> Result<(client_http1::SendRequest<Full<Bytes>>, Response<Incoming>), String> {
-    let mut outbound = Request::from_parts(parts, Full::new(body_bytes));
-
+) -> Result<(client_http1::SendRequest<LocalBody>, Response<Incoming>), String> {
     // Fast path: reuse an idle keep-alive connection to the local backend.
     if let Some(mut sender) = http_pool.take() {
         if sender.ready().await.is_ok() {
