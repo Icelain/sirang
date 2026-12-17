@@ -1,5 +1,5 @@
 use super::config::RemoteConfig;
-use super::groups::{strip_host_port, SharedConnection, TunnelGroups};
+use super::groups::{strip_host_port, SharedConnection, TunnelClient, TunnelGroups};
 use super::metrics::{self, Metrics};
 use crate::{cert, common::proto, errors::GenericError, quic};
 use bytes::Bytes;
@@ -246,7 +246,7 @@ async fn handle_group_registration(
 
     proto::send_command(&mut reg_stream, &proto::ProtoCommand::Registered).await?;
 
-    let shared: SharedConnection = Arc::new(quic_conn.handle());
+    let shared: SharedConnection = Arc::new(TunnelClient::new(quic_conn.handle()));
     if let Err(e) = groups.register(&group, shared.clone()).await {
         metrics.registration(&group, "error");
         return Err(Box::new(GenericError(e)));
@@ -392,59 +392,84 @@ async fn proxy_request(
         parts.headers.remove(hyper::header::CONTENT_LENGTH);
     }
 
-    let outbound = Request::from_parts(parts, Full::new(body_bytes));
+    let mut outbound = Request::from_parts(parts, Full::new(body_bytes));
 
-    let quic_stream = {
-        let mut handle = (*client).clone();
-        match handle.open_bidirectional_stream().await {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!(target: "sirang::proxy", "open stream failed group={group}: {e}");
-                if groups.unregister(&group, &client).await {
-                    metrics.client_unregistered(&group);
+    // Fast path: reuse an idle keep-alive HTTP/1 QUIC stream to this tunnel client.
+    let (sender, response) = 'send: {
+        if let Some(mut pooled) = client.take_http_sender() {
+            if pooled.ready().await.is_ok() {
+                match pooled.try_send_request(outbound).await {
+                    Ok(r) => break 'send (pooled, r),
+                    Err(mut e) => {
+                        if let Some(orig) = e.take_message() {
+                            outbound = orig;
+                        } else {
+                            log::warn!(target: "sirang::proxy", "pooled send_request failed");
+                            metrics.proxy_error();
+                            metrics.proxy_request(&host_key, group, 502, start.elapsed());
+                            return Ok(framed_error(
+                                StatusCode::BAD_GATEWAY,
+                                b"bad gateway: upstream error",
+                            ));
+                        }
+                    }
                 }
+            }
+        }
+
+        let quic_stream = {
+            let mut handle = client.handle.clone();
+            match handle.open_bidirectional_stream().await {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!(target: "sirang::proxy", "open stream failed group={group}: {e}");
+                    if groups.unregister(group, &client).await {
+                        metrics.client_unregistered(group);
+                    }
+                    metrics.proxy_error();
+                    metrics.proxy_request(&host_key, group, 502, start.elapsed());
+                    return Ok(framed_error(
+                        StatusCode::BAD_GATEWAY,
+                        b"bad gateway: tunnel stream error",
+                    ));
+                }
+            }
+        };
+
+        let io = TokioIo::new(quic_stream);
+        let (mut sender, conn) = match client_http1::Builder::new()
+            .preserve_header_case(true)
+            .handshake(io)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!(target: "sirang::proxy", "HTTP framing handshake failed: {e}");
                 metrics.proxy_error();
                 metrics.proxy_request(&host_key, &group, 502, start.elapsed());
                 return Ok(framed_error(
                     StatusCode::BAD_GATEWAY,
-                    b"bad gateway: tunnel stream error",
+                    b"bad gateway: framing error",
                 ));
             }
-        }
-    };
+        };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
 
-    let io = TokioIo::new(quic_stream);
-    let (mut sender, conn) = match client_http1::Builder::new()
-        .preserve_header_case(true)
-        .handshake(io)
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!(target: "sirang::proxy", "HTTP framing handshake failed: {e}");
-            metrics.proxy_error();
-            metrics.proxy_request(&host_key, &group, 502, start.elapsed());
-            return Ok(framed_error(
-                StatusCode::BAD_GATEWAY,
-                b"bad gateway: framing error",
-            ));
-        }
-    };
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let response = match sender.send_request(outbound).await {
-        Ok(r) => r,
-        Err(e) => {
-            log::warn!(target: "sirang::proxy", "send_request failed: {e}");
-            metrics.proxy_error();
-            metrics.proxy_request(&host_key, &group, 502, start.elapsed());
-            return Ok(framed_error(
-                StatusCode::BAD_GATEWAY,
-                b"bad gateway: upstream error",
-            ));
-        }
+        let response = match sender.send_request(outbound).await {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!(target: "sirang::proxy", "send_request failed: {e}");
+                metrics.proxy_error();
+                metrics.proxy_request(&host_key, &group, 502, start.elapsed());
+                return Ok(framed_error(
+                    StatusCode::BAD_GATEWAY,
+                    b"bad gateway: upstream error",
+                ));
+            }
+        };
+        (sender, response)
     };
 
     let status = response.status();
@@ -456,6 +481,8 @@ async fn proxy_request(
             return Err(std::io::Error::other(e));
         }
     };
+
+    client.put_http_sender(sender);
 
     strip_hop_by_hop(&mut res_parts.headers);
     res_parts.headers.remove(hyper::header::TRANSFER_ENCODING);

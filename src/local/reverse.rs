@@ -15,7 +15,66 @@ use hyper_util::rt::TokioIo;
 use s2n_quic::stream::BidirectionalStream;
 use std::error::Error;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use tokio::net::TcpStream;
+
+const MAX_IDLE_LOCAL_CONNS: usize = 128;
+
+struct LocalHttpPool {
+    addr: SocketAddr,
+    idle: Mutex<Vec<client_http1::SendRequest<Full<Bytes>>>>,
+}
+
+impl LocalHttpPool {
+    fn new(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            idle: Mutex::new(Vec::with_capacity(32)),
+        }
+    }
+
+    fn take(&self) -> Option<client_http1::SendRequest<Full<Bytes>>> {
+        let mut pool = self.idle.lock().unwrap();
+        while let Some(sender) = pool.pop() {
+            if !sender.is_closed() {
+                return Some(sender);
+            }
+        }
+        None
+    }
+
+    fn put(&self, sender: client_http1::SendRequest<Full<Bytes>>) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut pool = self.idle.lock().unwrap();
+        if pool.len() < MAX_IDLE_LOCAL_CONNS {
+            pool.push(sender);
+        }
+    }
+
+    async fn connect(&self) -> Result<client_http1::SendRequest<Full<Bytes>>, String> {
+        let stream = TcpStream::connect(self.addr)
+            .await
+            .map_err(|e| format!("Unable to connect to local address {}: {e}", self.addr))?;
+        let _ = stream.set_nodelay(true);
+        let io = TokioIo::new(stream);
+
+        let (sender, conn) = client_http1::Builder::new()
+            .preserve_header_case(true)
+            .handshake(io)
+            .await
+            .map_err(|e| format!("HTTP handshake with local failed: {e}"))?;
+
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                log::debug!("Local HTTP connection closed with error: {e}");
+            }
+        });
+
+        Ok(sender)
+    }
+}
 
 pub async fn reverse_local(
     mut config: LocalConfig,
@@ -55,6 +114,8 @@ pub async fn reverse_local(
         (command_stream, print_requests)
     };
 
+    let http_pool = Arc::new(LocalHttpPool::new(config.local_tcp_server_addr));
+
     let accept_loop = async {
         while let Some(s) = quic_client.accept_bidirectional_stream().await? {
             spawn_tunnel_handler(
@@ -63,6 +124,7 @@ pub async fn reverse_local(
                 config.buffer_size,
                 use_http,
                 print_requests,
+                http_pool.clone(),
             );
         }
         Ok::<(), Box<dyn Error + Send + Sync + 'static>>(())
@@ -192,10 +254,11 @@ fn spawn_tunnel_handler(
     buffer_size: usize,
     use_http: bool,
     print_requests: bool,
+    http_pool: Arc<LocalHttpPool>,
 ) {
     tokio::spawn(async move {
         if use_http {
-            if let Err(e) = handle_http_tunnel(quic_stream, tcp_addr, print_requests).await {
+            if let Err(e) = handle_http_tunnel(quic_stream, http_pool, print_requests).await {
                 log::debug!("HTTP tunnel stream error: {e}");
             }
         } else if let Err(e) = handle_single_tunnel(quic_stream, tcp_addr, buffer_size).await {
@@ -227,16 +290,18 @@ async fn handle_single_tunnel(
 /// optionally prints them when `-H/--http` is set, and proxies to the local TCP target.
 async fn handle_http_tunnel(
     quic_stream: BidirectionalStream,
-    local_tcp_addr: SocketAddr,
+    http_pool: Arc<LocalHttpPool>,
     print_requests: bool,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
     let io = TokioIo::new(quic_stream);
 
-    let service = service_fn(move |req: Request<Incoming>| async move {
-        proxy_http(req, local_tcp_addr, print_requests).await
+    let service = service_fn(move |req: Request<Incoming>| {
+        let http_pool = http_pool.clone();
+        async move { proxy_http(req, http_pool, print_requests).await }
     });
 
     if let Err(e) = server_http1::Builder::new()
+        .keep_alive(true)
         .preserve_header_case(true)
         .title_case_headers(false)
         .serve_connection(io, service)
@@ -250,7 +315,7 @@ async fn handle_http_tunnel(
 
 async fn proxy_http(
     req: Request<Incoming>,
-    local_tcp_addr: SocketAddr,
+    http_pool: Arc<LocalHttpPool>,
     print_requests: bool,
 ) -> Result<Response<Full<Bytes>>, std::io::Error> {
     let method = req.method().clone();
@@ -266,17 +331,21 @@ async fn proxy_http(
         display_http_request(&parts, &body_bytes);
     }
 
-    let outbound = Request::from_parts(parts, Full::new(body_bytes));
-    let response = send_to_local(outbound, local_tcp_addr)
+    let (sender, response) = send_to_local(parts, body_bytes, &http_pool)
         .await
         .map_err(std::io::Error::other)?;
 
-    let (res_parts, res_body) = response.into_parts();
+    let (mut res_parts, res_body) = response.into_parts();
     let res_bytes = res_body
         .collect()
         .await
         .map_err(|e| std::io::Error::other(format!("Failed to read response body: {e}")))?
         .to_bytes();
+
+    // Keep the QUIC stream alive even if the local backend replied with Connection: close.
+    res_parts.headers.remove(hyper::header::CONNECTION);
+
+    http_pool.put(sender);
 
     log::info!(
         "HTTP {} {} -> {} ({} bytes)",
@@ -309,31 +378,34 @@ fn display_http_request(parts: &hyper::http::request::Parts, body: &Bytes) {
 }
 
 async fn send_to_local(
-    req: Request<Full<Bytes>>,
-    local_tcp_addr: SocketAddr,
-) -> Result<Response<Incoming>, String> {
-    let stream = TcpStream::connect(local_tcp_addr)
-        .await
-        .map_err(|e| format!("Unable to connect to local address {local_tcp_addr}: {e}"))?;
-    let _ = stream.set_nodelay(true);
-    let io = TokioIo::new(stream);
+    parts: hyper::http::request::Parts,
+    body_bytes: Bytes,
+    http_pool: &LocalHttpPool,
+) -> Result<(client_http1::SendRequest<Full<Bytes>>, Response<Incoming>), String> {
+    let mut outbound = Request::from_parts(parts, Full::new(body_bytes));
 
-    let (mut sender, conn) = client_http1::Builder::new()
-        .preserve_header_case(true)
-        .handshake(io)
-        .await
-        .map_err(|e| format!("HTTP handshake with local failed: {e}"))?;
-
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            log::debug!("Local HTTP connection closed with error: {e}");
+    // Fast path: reuse an idle keep-alive connection to the local backend.
+    if let Some(mut sender) = http_pool.take() {
+        if sender.ready().await.is_ok() {
+            match sender.try_send_request(outbound).await {
+                Ok(resp) => return Ok((sender, resp)),
+                Err(mut e) => {
+                    if let Some(orig) = e.take_message() {
+                        outbound = orig;
+                    } else {
+                        return Err("Failed to send request to local on pooled connection".into());
+                    }
+                }
+            }
         }
-    });
+    }
 
-    sender
-        .send_request(req)
+    let mut sender = http_pool.connect().await?;
+    let resp = sender
+        .send_request(outbound)
         .await
-        .map_err(|e| format!("Failed to send request to local: {e}"))
+        .map_err(|e| format!("Failed to send request to local: {e}"))?;
+    Ok((sender, resp))
 }
 
 async fn handle_command_stream(command_stream: BidirectionalStream) {
