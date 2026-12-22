@@ -19,7 +19,7 @@ Traffic: **local TCP → QUIC → remote TCP target**.
 # Remote
 sirang forward remote -k key.pem -c cert.pem -f 127.0.0.1:80 -q 0.0.0.0:4433
 
-# Local (cert auto-downloaded; DNS names supported)
+# Local (verifies remote TLS against system root CAs; pass --ca-cert for self-signed certs)
 sirang forward local -r tunnel.example.com:4433 -l 127.0.0.1:8080
 ```
 
@@ -57,7 +57,9 @@ sirang reverse remote -k test_key.pem -c test_cert.pem \
 **Local** (register + proxy to a local HTTP service):
 
 ```bash
+# Local (use --ca-cert test_cert.pem for self-signed test certs)
 sirang reverse local -r localhost:7171 -l 127.0.0.1:8080 \
+  --ca-cert test_cert.pem \
   --group localhost --user user --password pass
 ```
 
@@ -96,10 +98,17 @@ Each group's own name is also automatically routable as a `Host` even if not rep
 | `--http` / `-H` | Shared HTTP listen address (enables group mode) |
 | `--groups` / `-g` | Path to groups YAML (requires `--http`; conflicts with `--group`/`--user`/`--password`/`--token`) |
 | `--group` | Default group name when not using `--groups` (requires `--http`; default `localhost`) |
-| `--user` / `--password` | Basic auth for the default group (requires both flags and `--http`) |
-| `--token` | Bearer auth for the default group (requires `--http`) |
-| `--management` / `-m` | Management HTTP address (`GET /metrics`, `GET /healthz`, `GET /health`) |
-| `--connect-password` | Optional password; remote challenges locals with `AUTH_REQUIRED` on connect |
+| `--user` / `--password` | Basic auth for the default group (requires both flags and `--http`; `--password` also reads `SIRANG_PASSWORD`) |
+| `--token` | Bearer auth for the default group (requires `--http`; also reads `SIRANG_TOKEN`) |
+| `--management` / `-m` | Management HTTP address (`GET /metrics`, `GET /healthz`, `GET /health`, `GET /readyz`) |
+| `--connect-password` | Optional password; remote challenges locals with `AUTH_REQUIRED` on connect (also reads `SIRANG_CONNECT_PASSWORD`) |
+| `--trust-proxy` | Repeatable IP or CIDR (e.g. `127.0.0.1`, `10.0.0.0/8`) trusted to supply `X-Forwarded-Host` / `X-Forwarded-For` |
+| `--max-connections` | Max concurrent public HTTP connections (default `4096`) |
+| `--max-clients-per-group` | Max active tunnel clients per group (default `64`) |
+| `--max-streams` | Max concurrent QUIC streams per client (default `1024`) |
+| `--request-timeout` | Upstream HTTP response header timeout in seconds (default `60`) |
+| `--shutdown-timeout` | Graceful in-flight request drain timeout in seconds on `SIGINT`/`SIGTERM` (default `15`) |
+| `--insecure-cert-server` | Opt-in dev flag to serve TLS cert over plain TCP on QUIC port + 1 (disabled by default) |
 
 #### Connect password (optional)
 
@@ -127,32 +136,38 @@ This is separate from group **basic/bearer** registration auth (`--user` / `--pa
 
 In group HTTP mode the remote uses **hyper HTTP/1 framing** on both edges:
 
-- Public & tunnel edges preserve header case, collect bodies, and set definitive `Content-Length` where allowed by RFC 9110
-- Tunnel side: HTTP/1 client handshake over each QUIC stream (not raw byte copy)
-- Hop-by-hop headers stripped; `Via: 1.1 sirang` appended on requests and responses
+- Public & tunnel edges preserve header case, inline small bodies (`<= 256 KiB`) with definitive `Content-Length`, and zero-copy stream larger or chunked bodies
+- Tunnel side: pooled keep-alive HTTP/1 connections over QUIC streams with automatic failover across healthy clients in a group
+- Hop-by-hop headers stripped; `Via: 1.1 sirang`, `X-Forwarded-For`, and `X-Forwarded-Proto` managed safely (`X-Forwarded-Host` is only trusted from `--trust-proxy` peers)
+- Slowloris header-read timeout, upstream request timeout (`504`), per-IP auth failure rate limiting, and `SIGINT`/`SIGTERM` graceful draining
 - Structured proxy logs: method, URI, host, group, status, bytes, latency
 
-With `--management 127.0.0.1:9090` the remote exposes Prometheus text metrics and health checks:
+With `--management 127.0.0.1:9090` the remote exposes Prometheus text metrics, liveness, and readiness checks:
 
 ```bash
 curl http://127.0.0.1:9090/metrics
 curl http://127.0.0.1:9090/healthz
 curl http://127.0.0.1:9090/health
+curl http://127.0.0.1:9090/readyz
 ```
 
-Metrics include registrations, active clients, proxy request counts by host/group/status, in-flight requests (`sirang_proxy_requests_inflight`), latency summaries in seconds (`sirang_proxy_request_duration_seconds`), QUIC accepts, and framing/proxy errors.
+Metrics include registrations, active clients, proxy request counts by host/group/status (with cardinality caps & unknown-host bucketing), in-flight requests (`sirang_proxy_requests_inflight`), readiness (`sirang_ready`), latency summaries in seconds (`sirang_proxy_request_duration_seconds`), QUIC accepts, and framing/proxy errors.
 
 | Local flags | Description |
 |-------------|-------------|
 | `--remote` / `-r` | Remote sirang instance as `host:port` (required; DNS names supported) |
 | `--local` / `-l` | Local TCP/HTTP address to tunnel (default `127.0.0.1:8080`) |
 | `--group` | Tunnel group to join (enables registration + HTTP proxy to `--local`) |
-| `--user` / `--password` | Basic auth for registration (requires both flags and `--group`; conflicts with `--token`) |
-| `--token` | Bearer token for registration (requires `--group`; conflicts with `--user`/`--password`) |
+| `--user` / `--password` | Basic auth for registration (requires both flags and `--group`; conflicts with `--token`; `--password` also reads `SIRANG_PASSWORD`) |
+| `--token` | Bearer token for registration (requires `--group`; conflicts with `--user`/`--password`; also reads `SIRANG_TOKEN`) |
 | `--http` / `-H` | Parse HTTP on streams and print requests to stdout (legacy HTTP mode, or verbose request printing in group mode) |
-| `--connect-password` | Password to send when remote challenges on connect |
+| `--connect-password` | Password to send when remote challenges on connect (also reads `SIRANG_CONNECT_PASSWORD`) |
+| `--ca-cert` | Path to a PEM CA/server certificate to trust (defaults to the host OS root CA store) |
+| `--insecure-fetch-cert` | Opt-in dev flag to fetch and cache the remote cert from `QUIC port + 1` under `~/.sirang/certs/` |
+| `--no-reconnect` | Exit instead of automatically reconnecting on transient disconnects |
+| `--max-streams` | Max concurrent QUIC streams (default `1024`) |
 
-TLS certificates for locals are still **auto-downloaded** from the remote (QUIC port + 1) and cached under `~/.sirang/certs/`.
+Locals verify the remote's TLS certificate against the **host OS root CA store** by default (for public CA / Let's Encrypt deployments), or against `--ca-cert <PATH>` for private/self-signed certs. The legacy plain-TCP auto-download (`QUIC port + 1`) is disabled by default and requires opting in on both sides (`--insecure-cert-server` on remote, `--insecure-fetch-cert` on local). Locals automatically reconnect with exponential backoff on transient disconnects and respond to control-stream `PING`/`PONG` keepalives.
 
 ## Tunnel options
 

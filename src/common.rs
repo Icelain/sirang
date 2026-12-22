@@ -6,6 +6,65 @@ pub enum TunnelType {
     Reverse,
 }
 
+/// Wait for either `Ctrl-C` (`SIGINT`) or Unix `SIGTERM`.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = match signal(SignalKind::terminate()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                log::warn!("Failed to install SIGTERM handler: {e}");
+                None
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                log::info!("Received SIGINT (Ctrl-C), initiating graceful shutdown...");
+            }
+            _ = async {
+                if let Some(ref mut s) = term {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                log::info!("Received SIGTERM, initiating graceful shutdown...");
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            log::info!("Received Ctrl-C, initiating graceful shutdown...");
+        }
+    }
+}
+
+/// Spawn a watcher task that signals `true` on `SIGINT` or `SIGTERM`.
+pub fn spawn_shutdown_watcher() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = tx.send(true);
+    });
+    rx
+}
+
+/// Resolve once the shutdown watch channel becomes `true`.
+pub async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 pub mod proto {
     use crate::errors::GenericError;
     use core::str;
@@ -37,6 +96,10 @@ pub mod proto {
         Auth(String),
         AuthOk,
         AuthErr(String),
+        /// Control-stream keepalive probe.
+        Ping,
+        /// Control-stream keepalive reply.
+        Pong,
     }
 
     impl ProtoCommand {
@@ -65,6 +128,8 @@ pub mod proto {
                 ProtoCommand::Auth(password) => Bytes::from(format!("AUTH {password}")),
                 ProtoCommand::AuthOk => Bytes::from_static(b"AUTH_OK"),
                 ProtoCommand::AuthErr(msg) => Bytes::from(format!("AUTH_ERR {msg}")),
+                ProtoCommand::Ping => Bytes::from_static(b"PING"),
+                ProtoCommand::Pong => Bytes::from_static(b"PONG"),
             }
         }
 
@@ -91,6 +156,8 @@ pub mod proto {
                 "REGISTERED" if rest.is_none() => Some(ProtoCommand::Registered),
                 "AUTH_REQUIRED" if rest.is_none() => Some(ProtoCommand::AuthRequired),
                 "AUTH_OK" if rest.is_none() => Some(ProtoCommand::AuthOk),
+                "PING" if rest.is_none() => Some(ProtoCommand::Ping),
+                "PONG" if rest.is_none() => Some(ProtoCommand::Pong),
                 "AUTH_ERR" => {
                     let msg = rest.filter(|s| !s.is_empty()).unwrap_or("error");
                     Some(ProtoCommand::AuthErr(msg.to_string()))
@@ -300,6 +367,8 @@ pub mod proto {
                 b"AUTH ",
                 b"CLOSED extra",
                 b"ACK extra",
+                b"PING extra",
+                b"PONG extra",
                 b"",
             ] {
                 assert!(
@@ -318,6 +387,8 @@ pub mod proto {
                 ProtoCommand::Auth("s3cret".into()),
                 ProtoCommand::Auth("pass with spaces".into()),
                 ProtoCommand::AuthErr("bad password".into()),
+                ProtoCommand::Ping,
+                ProtoCommand::Pong,
             ] {
                 assert_eq!(ProtoCommand::decode(cmd.encode()).unwrap(), cmd);
             }

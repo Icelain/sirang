@@ -1,62 +1,120 @@
-use super::config::RemoteConfig;
+use super::config::{IpNet, RemoteConfig};
 use super::groups::{strip_host_port, SharedConnection, TunnelBody, TunnelClient, TunnelGroups};
 use super::metrics::{self, Metrics};
-use crate::{cert, common::proto, errors::GenericError, quic};
+use crate::{
+    cert,
+    common::{proto, wait_for_shutdown},
+    errors::GenericError,
+    quic,
+};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use hyper::client::conn::http1 as client_http1;
-use hyper::header::{HeaderValue, CONNECTION, HOST, VIA};
+use hyper::header::{HeaderName, HeaderValue, CONNECTION, HOST, VIA};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use s2n_quic::stream::BidirectionalStream;
-use std::{error::Error, net::SocketAddr, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    error::Error,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{
         mpsc::{self, Sender},
-        watch,
+        watch, Semaphore,
     },
 };
 
-fn spawn_shutdown_watcher() -> watch::Receiver<bool> {
-    let (tx, rx) = watch::channel(false);
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            log::info!("Received Ctrl-C signal, initiating shutdown...");
-            let _ = tx.send(true);
-        }
-    });
-    rx
+const MAX_AUTH_FAILURES_PER_WINDOW: u32 = 10;
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRACKED_AUTH_IPS: usize = 8192;
+
+static X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+static X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+static X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+
+/// Bounded per-IP auth failure tracker to throttle brute-force AUTH/REGISTER attempts.
+struct AuthRateLimiter {
+    entries: Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
 
-async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
-        return;
+impl AuthRateLimiter {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
     }
-    while rx.changed().await.is_ok() {
-        if *rx.borrow() {
+
+    fn is_blocked(&self, ip: Option<IpAddr>) -> bool {
+        let Some(ip) = ip else {
+            return false;
+        };
+        let mut map = self.entries.lock().unwrap();
+        let now = Instant::now();
+        if let Some((count, start)) = map.get(&ip).copied() {
+            if now.duration_since(start) >= AUTH_FAILURE_WINDOW {
+                map.remove(&ip);
+                false
+            } else {
+                count >= MAX_AUTH_FAILURES_PER_WINDOW
+            }
+        } else {
+            false
+        }
+    }
+
+    fn record_failure(&self, ip: Option<IpAddr>) {
+        let Some(ip) = ip else {
             return;
+        };
+        let mut map = self.entries.lock().unwrap();
+        let now = Instant::now();
+        if map.len() >= MAX_TRACKED_AUTH_IPS && !map.contains_key(&ip) {
+            map.retain(|_, (_, start)| now.duration_since(*start) < AUTH_FAILURE_WINDOW);
+            if map.len() >= MAX_TRACKED_AUTH_IPS {
+                return;
+            }
+        }
+        let entry = map.entry(ip).or_insert((0, now));
+        if now.duration_since(entry.1) >= AUTH_FAILURE_WINDOW {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
         }
     }
-    std::future::pending::<()>().await;
+
+    fn clear(&self, ip: Option<IpAddr>) {
+        if let Some(ip) = ip {
+            self.entries.lock().unwrap().remove(&ip);
+        }
+    }
 }
 
-pub async fn reverse_remote(
+pub async fn reverse_remote_with_shutdown(
     config: RemoteConfig,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    cert::serve_cert(config.cert_listen_addr(), config.tls_cert.clone()).await?;
+    if config.insecure_cert_server {
+        log::warn!(
+            "Insecure plaintext certificate server enabled on {}; do not expose this port to untrusted networks",
+            config.cert_listen_addr()
+        );
+        cert::serve_cert(config.cert_listen_addr(), config.tls_cert.clone()).await?;
+    }
 
     let metrics = Metrics::new();
     if let Some(mgmt) = config.management_address {
         metrics::serve_management(mgmt, metrics.clone()).await?;
     }
-
-    let shutdown_rx = spawn_shutdown_watcher();
 
     match (&config.http_address, &config.tunnel_groups) {
         (Some(_), Some(_)) => run_group_http_mode(config, metrics, shutdown_rx).await,
@@ -82,8 +140,15 @@ async fn run_group_http_mode(
     let groups = config.tunnel_groups.clone().expect("group mode");
     let http_addr = config.http_address.expect("group mode");
 
-    let mut quic_srv =
-        quic::new_quic_server(config.quic_address, &config.tls_cert, &config.tls_key).await?;
+    // Bind HTTP listener first so a bind error never leaks a running QUIC server.
+    let http_listener = TcpListener::bind(http_addr).await?;
+    let mut quic_srv = quic::new_quic_server_with_limits(
+        config.quic_address,
+        &config.tls_cert,
+        &config.tls_key,
+        &config.quic_limits,
+    )
+    .await?;
 
     log::info!("QUIC tunnel listener on {}", config.quic_address);
     log::info!("HTTP reverse-proxy listener on {http_addr}");
@@ -94,9 +159,10 @@ async fn run_group_http_mode(
 
     let groups_accept = groups.clone();
     let metrics_accept = metrics.clone();
-    let connect_password = config.connect_password.clone();
+    let rate_limiter = Arc::new(AuthRateLimiter::new());
+    let cfg_accept = config.clone();
     let mut accept_shutdown = shutdown_rx.clone();
-    tokio::spawn(async move {
+    let quic_task = tokio::spawn(async move {
         loop {
             let conn = tokio::select! {
                 res = quic_srv.accept() => match res {
@@ -108,14 +174,16 @@ async fn run_group_http_mode(
             metrics_accept.quic_accepted();
             let groups = groups_accept.clone();
             let metrics = metrics_accept.clone();
-            let connect_password = connect_password.clone();
+            let rate_limiter = rate_limiter.clone();
+            let cfg = cfg_accept.clone();
             let client_shutdown = accept_shutdown.clone();
             tokio::spawn(async move {
                 if let Err(e) = handle_group_registration(
                     conn,
                     groups,
                     metrics,
-                    connect_password,
+                    rate_limiter,
+                    cfg,
                     client_shutdown,
                 )
                 .await
@@ -124,9 +192,18 @@ async fn run_group_http_mode(
                 }
             });
         }
+        drop(quic_srv);
     });
 
-    serve_http_proxy(http_addr, groups, metrics, &mut shutdown_rx).await
+    let res =
+        serve_http_proxy(http_listener, http_addr, groups, metrics, config, &mut shutdown_rx).await;
+    if tokio::time::timeout(Duration::from_secs(2), quic_task)
+        .await
+        .is_err()
+    {
+        log::debug!("QUIC accept task did not exit within 2s during shutdown");
+    }
+    res
 }
 
 /// Negotiate connect-password authentication on the control stream.
@@ -182,141 +259,255 @@ async fn handle_group_registration(
     mut quic_conn: s2n_quic::Connection,
     groups: TunnelGroups,
     metrics: Metrics,
-    connect_password: Option<String>,
+    rate_limiter: Arc<AuthRateLimiter>,
+    config: RemoteConfig,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    let peer = quic_conn
-        .remote_addr()
+    let peer_addr = quic_conn.remote_addr().ok();
+    let peer_ip = peer_addr.map(|a| a.ip());
+    let peer = peer_addr
         .map(|a| a.to_string())
-        .unwrap_or_else(|_| "?".into());
+        .unwrap_or_else(|| "?".into());
 
-    let Some(mut reg_stream) = quic_conn.accept_bidirectional_stream().await? else {
-        return Ok(());
-    };
+    if rate_limiter.is_blocked(peer_ip) {
+        log::warn!("Rejecting rate-limited tunnel client from {peer}");
+        metrics.registration(metrics::UNKNOWN_LABEL, "rate_limited");
+        return Err(Box::new(GenericError(
+            "too many authentication failures; try again later".into(),
+        )));
+    }
 
-    if let Err(e) = negotiate_connect_auth(&mut reg_stream, connect_password.as_deref()).await {
-        if connect_password.is_some() {
-            metrics.registration("_", "unauthorized");
+    let (mut reg_stream, group) = tokio::time::timeout(config.handshake_timeout, async {
+        let Some(mut reg_stream) = quic_conn.accept_bidirectional_stream().await? else {
+            return Ok::<_, Box<dyn Error + Send + Sync + 'static>>(None);
+        };
+
+        if let Err(e) =
+            negotiate_connect_auth(&mut reg_stream, config.connect_password.as_deref()).await
+        {
+            if config.connect_password.is_some() {
+                rate_limiter.record_failure(peer_ip);
+                metrics.registration("_", "unauthorized");
+            }
+            return Err(e);
         }
+
+        let cmd = match proto::recv_command(&mut reg_stream).await {
+            Ok(Some(cmd)) => cmd,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                metrics.registration("_", "error");
+                let _ = proto::send_command(
+                    &mut reg_stream,
+                    &proto::ProtoCommand::RegisterErr("invalid registration command".into()),
+                )
+                .await;
+                return Err(e);
+            }
+        };
+
+        let (group, authorization) = match cmd {
+            proto::ProtoCommand::Register {
+                group,
+                authorization,
+            } => (group, authorization),
+            _ => {
+                metrics.registration("_", "error");
+                let _ = proto::send_command(
+                    &mut reg_stream,
+                    &proto::ProtoCommand::RegisterErr("expected REGISTER".into()),
+                )
+                .await;
+                return Err(Box::new(GenericError("expected REGISTER".into())));
+            }
+        };
+
+        if let Err(e) = groups.authenticate(&group, authorization.as_deref()) {
+            rate_limiter.record_failure(peer_ip);
+            let (metric_group, result) = if !groups.has_group(&group) {
+                (metrics::UNKNOWN_LABEL, "not_found")
+            } else {
+                (group.as_str(), "unauthorized")
+            };
+            metrics.registration(metric_group, result);
+            let _ = proto::send_command(
+                &mut reg_stream,
+                &proto::ProtoCommand::RegisterErr(e.clone()),
+            )
+            .await;
+            return Err(Box::new(GenericError(e)));
+        }
+
+        Ok(Some((reg_stream, group)))
+    })
+    .await
+    .map_err(|_| {
+        Box::new(GenericError(format!(
+            "tunnel client {peer} timed out during handshake"
+        ))) as Box<dyn Error + Send + Sync + 'static>
+    })??
+    .ok_or_else(|| {
+        Box::new(GenericError("client closed before registration".into()))
+            as Box<dyn Error + Send + Sync + 'static>
+    })?;
+
+    rate_limiter.clear(peer_ip);
+
+    let shared: SharedConnection = Arc::new(TunnelClient::new(quic_conn.handle()));
+    if let Err(e) = groups
+        .register_with_limit(&group, shared.clone(), config.max_clients_per_group)
+        .await
+    {
+        metrics.registration(&group, "error");
+        let _ = proto::send_command(&mut reg_stream, &proto::ProtoCommand::RegisterErr(e.clone()))
+            .await;
+        return Err(Box::new(GenericError(e)));
+    }
+
+    if let Err(e) = proto::send_command(&mut reg_stream, &proto::ProtoCommand::Registered).await {
+        groups.unregister(&group, &shared).await;
         return Err(e);
     }
 
-    let cmd = match proto::recv_command(&mut reg_stream).await {
-        Ok(Some(cmd)) => cmd,
-        Ok(None) => return Ok(()),
-        Err(e) => {
-            metrics.registration("_", "error");
-            let _ = proto::send_command(
-                &mut reg_stream,
-                &proto::ProtoCommand::RegisterErr("invalid registration command".into()),
-            )
-            .await;
-            return Err(e);
-        }
-    };
-
-    let (group, authorization) = match cmd {
-        proto::ProtoCommand::Register {
-            group,
-            authorization,
-        } => (group, authorization),
-        _ => {
-            metrics.registration("_", "error");
-            let _ = proto::send_command(
-                &mut reg_stream,
-                &proto::ProtoCommand::RegisterErr("expected REGISTER".into()),
-            )
-            .await;
-            return Err(Box::new(GenericError("expected REGISTER".into())));
-        }
-    };
-
-    if let Err(e) = groups.authenticate(&group, authorization.as_deref()) {
-        let result = if e.contains("unknown") {
-            "not_found"
-        } else {
-            "unauthorized"
-        };
-        metrics.registration(&group, result);
-        let _ = proto::send_command(
-            &mut reg_stream,
-            &proto::ProtoCommand::RegisterErr(e.clone()),
-        )
-        .await;
-        return Err(Box::new(GenericError(e)));
-    }
-
-    proto::send_command(&mut reg_stream, &proto::ProtoCommand::Registered).await?;
-
-    let shared: SharedConnection = Arc::new(TunnelClient::new(quic_conn.handle()));
-    if let Err(e) = groups.register(&group, shared.clone()).await {
-        metrics.registration(&group, "error");
-        return Err(Box::new(GenericError(e)));
-    }
     metrics.registration(&group, "ok");
     metrics.client_registered(&group);
     log::info!("Registered tunnel client from {peer} on group {group}");
 
     // Keep `quic_conn` alive while monitoring the registration control stream.
-    let _keep_conn = quic_conn;
+    let keep_conn = quic_conn;
 
-    // Monitor the registration control stream for graceful close, disconnect,
-    // or remote shutdown so the client is cleanly unregistered.
-    loop {
-        tokio::select! {
-            res = proto::recv_command(&mut reg_stream) => match res {
-                Ok(Some(proto::ProtoCommand::Closed)) => {
-                    log::debug!("Group client {peer} closed connection");
-                    let _ = proto::send_command(&mut reg_stream, &proto::ProtoCommand::Ack).await;
-                    break;
-                }
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => {
-                    log::debug!("Group client {peer} disconnected");
-                    break;
-                }
-            },
-            _ = wait_for_shutdown(&mut shutdown_rx) => {
-                let _ = proto::send_command(&mut reg_stream, &proto::ProtoCommand::Closed).await;
-                break;
-            }
-        }
-    }
+    monitor_control_stream(
+        &mut reg_stream,
+        &peer,
+        config.keepalive_interval,
+        config.keepalive_timeout,
+        &mut shutdown_rx,
+    )
+    .await;
 
     if groups.unregister(&group, &shared).await {
         metrics.client_unregistered(&group);
     }
+    keep_conn.close(0u32.into());
     Ok(())
 }
 
+/// Monitor a control stream with periodic `PING`/`PONG` keepalive probes,
+/// graceful close handling, and remote shutdown notification.
+async fn monitor_control_stream(
+    stream: &mut BidirectionalStream,
+    peer: &str,
+    keepalive_interval: Duration,
+    keepalive_timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let mut ping_ticker = tokio::time::interval(keepalive_interval);
+    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so we wait a full interval before first PING.
+    ping_ticker.tick().await;
+
+    let mut awaiting_pong = false;
+    let pong_sleep = tokio::time::sleep(keepalive_timeout);
+    tokio::pin!(pong_sleep);
+
+    loop {
+        tokio::select! {
+            res = proto::recv_command(stream) => match res {
+                Ok(Some(proto::ProtoCommand::Closed)) => {
+                    log::debug!("Client {peer} closed connection");
+                    let _ = proto::send_command(stream, &proto::ProtoCommand::Ack).await;
+                    break;
+                }
+                Ok(Some(proto::ProtoCommand::Pong)) => {
+                    awaiting_pong = false;
+                }
+                Ok(Some(proto::ProtoCommand::Ping)) => {
+                    if proto::send_command(stream, &proto::ProtoCommand::Pong).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    log::debug!("Client {peer} disconnected");
+                    break;
+                }
+            },
+            _ = ping_ticker.tick(), if !awaiting_pong => {
+                if let Err(e) = proto::send_command(stream, &proto::ProtoCommand::Ping).await {
+                    log::debug!("Failed to send PING to {peer}: {e}");
+                    break;
+                }
+                awaiting_pong = true;
+                pong_sleep.as_mut().reset(tokio::time::Instant::now() + keepalive_timeout);
+            },
+            _ = &mut pong_sleep, if awaiting_pong => {
+                log::warn!("Client {peer} missed keepalive PONG ({keepalive_timeout:?}); disconnecting");
+                break;
+            },
+            _ = wait_for_shutdown(shutdown_rx) => {
+                let _ = proto::send_command(stream, &proto::ProtoCommand::Closed).await;
+                break;
+            }
+        }
+    }
+}
+
 async fn serve_http_proxy(
+    listener: TcpListener,
     http_addr: SocketAddr,
     groups: TunnelGroups,
     metrics: Metrics,
+    config: RemoteConfig,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    let listener = TcpListener::bind(http_addr).await?;
-    log::info!("HTTP proxy accepting connections on {http_addr}");
+    let conn_sem = Arc::new(Semaphore::new(config.max_connections.max(1)));
+    let trusted_proxies: Arc<Vec<IpNet>> = Arc::new(config.trusted_proxies.clone());
+    let header_read_timeout = config.header_read_timeout;
+    let request_timeout = config.request_timeout;
+    let shutdown_timeout = config.shutdown_timeout;
+    log::info!(
+        "HTTP proxy accepting connections on {http_addr} (max_conns={}, header_timeout={}s, request_timeout={}s)",
+        config.max_connections,
+        header_read_timeout.as_secs(),
+        request_timeout.as_secs()
+    );
 
     loop {
         let (stream, peer) = tokio::select! {
             res = listener.accept() => res?,
             _ = wait_for_shutdown(shutdown_rx) => {
-                log::info!("Global shutdown signal received, exiting...");
+                log::info!("Shutdown signal received; marking /readyz not-ready and draining in-flight requests...");
+                metrics.set_ready(false);
+                drop(listener);
+                drain_inflight(&metrics, shutdown_timeout).await;
                 return Ok(());
             }
         };
+
+        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+            log::warn!("Max public HTTP connections ({}) reached; rejecting {peer}", config.max_connections);
+            metrics.proxy_error();
+            drop(stream);
+            continue;
+        };
+
         let _ = stream.set_nodelay(true);
         let groups = groups.clone();
         let metrics = metrics.clone();
+        let trusted_proxy = trusted_proxies.iter().any(|net| net.contains(peer.ip()));
+        let peer_ip = peer.ip();
         tokio::spawn(async move {
+            let _permit = permit;
             let io = TokioIo::new(stream);
             let svc = service_fn(move |req| {
                 let groups = groups.clone();
                 let metrics = metrics.clone();
-                async move { proxy_request(req, groups, metrics).await }
+                async move {
+                    proxy_request(req, groups, metrics, peer_ip, trusted_proxy, request_timeout)
+                        .await
+                }
             });
-            // Preserve header case and use tuned HTTP/1 framing on the public edge.
+            // Preserve header case, enforce header read timeout, and use tuned HTTP/1 framing.
             if let Err(e) = server_http1::Builder::new()
                 .keep_alive(true)
                 .preserve_header_case(true)
@@ -324,12 +515,30 @@ async fn serve_http_proxy(
                 .max_buf_size(256 * 1024)
                 .writev(true)
                 .pipeline_flush(true)
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_read_timeout)
                 .serve_connection(io, svc)
                 .await
             {
                 log::debug!("HTTP connection from {peer} ended: {e}");
             }
         });
+    }
+}
+
+async fn drain_inflight(metrics: &Metrics, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let inflight = metrics.inflight();
+        if inflight <= 0 {
+            log::info!("All in-flight HTTP requests drained cleanly");
+            return;
+        }
+        if Instant::now() >= deadline {
+            log::warn!("Graceful drain timed out with {inflight} in-flight request(s) remaining");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -420,17 +629,22 @@ async fn proxy_request(
     req: Request<Incoming>,
     groups: TunnelGroups,
     metrics: Metrics,
+    peer_ip: IpAddr,
+    trusted_proxy: bool,
+    request_timeout: Duration,
 ) -> Result<Response<ProxyBody>, std::io::Error> {
     let _inflight = metrics.track_inflight();
     let start = Instant::now();
 
-    // Clone the refcounted HeaderValue (zero heap copy) so we can borrow host_key
-    // across `req.into_parts()`.
-    let host_hdr = req
-        .headers()
-        .get("x-forwarded-host")
-        .or_else(|| req.headers().get(HOST))
-        .cloned();
+    // Only trust X-Forwarded-Host when the TCP peer is an explicitly configured trusted proxy.
+    let host_hdr = if trusted_proxy {
+        req.headers()
+            .get(&X_FORWARDED_HOST)
+            .or_else(|| req.headers().get(HOST))
+            .cloned()
+    } else {
+        req.headers().get(HOST).cloned()
+    };
     let host_key = host_hdr
         .as_ref()
         .and_then(|v| v.to_str().ok())
@@ -439,14 +653,16 @@ async fn proxy_request(
 
     let Some(group) = groups.resolve_group(host_key) else {
         log::debug!(target: "sirang::proxy", "unknown host host={host_key}");
-        metrics.proxy_request(host_key, "_", 502, start.elapsed());
+        // Bucket unknown hosts under a fixed label to prevent metric cardinality DoS.
+        metrics.proxy_request(metrics::UNKNOWN_LABEL, "_", 502, start.elapsed());
         return Ok(framed_error(
             StatusCode::BAD_GATEWAY,
             b"bad gateway: unknown host",
         ));
     };
 
-    let Some(client) = groups.next_client(group) else {
+    let max_attempts = groups.client_count(group).clamp(1, 3);
+    let Some(first_client) = groups.next_client(group) else {
         log::debug!(target: "sirang::proxy", "no clients group={group} host={host_key}");
         metrics.proxy_request(host_key, group, 502, start.elapsed());
         return Ok(framed_error(
@@ -469,6 +685,35 @@ async fn proxy_request(
     parts
         .headers
         .append(VIA, HeaderValue::from_static("1.1 sirang"));
+
+    // Sanitize / set X-Forwarded-* headers based on trusted proxy status.
+    let peer_ip_str = peer_ip.to_string();
+    if trusted_proxy {
+        let xff_val = match parts
+            .headers
+            .get(&X_FORWARDED_FOR)
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(existing) if !existing.is_empty() => format!("{existing}, {peer_ip_str}"),
+            _ => peer_ip_str,
+        };
+        if let Ok(val) = HeaderValue::from_str(&xff_val) {
+            parts.headers.insert(X_FORWARDED_FOR.clone(), val);
+        }
+        if !parts.headers.contains_key(&X_FORWARDED_PROTO) {
+            parts
+                .headers
+                .insert(X_FORWARDED_PROTO.clone(), HeaderValue::from_static("http"));
+        }
+    } else {
+        parts.headers.remove(&X_FORWARDED_HOST);
+        if let Ok(val) = HeaderValue::from_str(&peer_ip_str) {
+            parts.headers.insert(X_FORWARDED_FOR.clone(), val);
+        }
+        parts
+            .headers
+            .insert(X_FORWARDED_PROTO.clone(), HeaderValue::from_static("http"));
+    }
 
     // Fast path for empty or small known-size request bodies; stream larger/chunked bodies.
     let outbound_body = if body.is_end_stream() {
@@ -501,13 +746,27 @@ async fn proxy_request(
 
     let mut outbound = Request::from_parts(parts, outbound_body);
 
-    // Fast path: reuse an idle keep-alive HTTP/1 QUIC stream to this tunnel client.
-    let (sender, response) = 'send: {
+    // Send with automatic failover across healthy clients in the group if opening
+    // a tunnel stream / handshake fails before any request bytes are transmitted.
+    let mut tried: Vec<SharedConnection> = Vec::with_capacity(max_attempts);
+    let mut current_client = Some(first_client);
+    let (client, sender, response) = 'send: loop {
+        let Some(client) = current_client.take() else {
+            metrics.proxy_error();
+            metrics.proxy_request(host_key, group, 502, start.elapsed());
+            return Ok(framed_error(
+                StatusCode::BAD_GATEWAY,
+                b"bad gateway: no healthy tunnel clients",
+            ));
+        };
+
+        // Fast path: reuse an idle keep-alive HTTP/1 QUIC stream to this tunnel client.
         if let Some(mut pooled) = client.take_http_sender() {
             if pooled.ready().await.is_ok() {
-                match pooled.try_send_request(outbound).await {
-                    Ok(r) => break 'send (pooled, r),
-                    Err(mut e) => {
+                match tokio::time::timeout(request_timeout, pooled.try_send_request(outbound)).await
+                {
+                    Ok(Ok(r)) => break 'send (client, pooled, r),
+                    Ok(Err(mut e)) => {
                         if let Some(orig) = e.take_message() {
                             outbound = orig;
                         } else {
@@ -520,18 +779,32 @@ async fn proxy_request(
                             ));
                         }
                     }
+                    Err(_) => {
+                        log::warn!(target: "sirang::proxy", "upstream request timed out group={group}");
+                        metrics.proxy_error();
+                        metrics.proxy_request(host_key, group, 504, start.elapsed());
+                        return Ok(framed_error(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            b"gateway timeout: upstream timed out",
+                        ));
+                    }
                 }
             }
         }
 
         let quic_stream = {
             let mut handle = client.handle.clone();
-            match handle.open_bidirectional_stream().await {
-                Ok(s) => s,
-                Err(e) => {
+            match tokio::time::timeout(request_timeout, handle.open_bidirectional_stream()).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
                     log::warn!(target: "sirang::proxy", "open stream failed group={group}: {e}");
                     if groups.unregister(group, &client).await {
                         metrics.client_unregistered(group);
+                    }
+                    tried.push(client);
+                    if tried.len() < max_attempts {
+                        current_client = groups.next_client_excluding(group, &tried);
+                        continue 'send;
                     }
                     metrics.proxy_error();
                     metrics.proxy_request(host_key, group, 502, start.elapsed());
@@ -540,20 +813,37 @@ async fn proxy_request(
                         b"bad gateway: tunnel stream error",
                     ));
                 }
+                Err(_) => {
+                    log::warn!(target: "sirang::proxy", "open stream timed out group={group}");
+                    metrics.proxy_error();
+                    metrics.proxy_request(host_key, group, 504, start.elapsed());
+                    return Ok(framed_error(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        b"gateway timeout: tunnel stream timed out",
+                    ));
+                }
             }
         };
 
         let io = TokioIo::new(quic_stream);
-        let (mut sender, conn) = match client_http1::Builder::new()
-            .preserve_header_case(true)
-            .max_buf_size(256 * 1024)
-            .writev(true)
-            .handshake(io)
-            .await
+        let (mut sender, conn) = match tokio::time::timeout(
+            request_timeout,
+            client_http1::Builder::new()
+                .preserve_header_case(true)
+                .max_buf_size(256 * 1024)
+                .writev(true)
+                .handshake(io),
+        )
+        .await
         {
-            Ok(v) => v,
-            Err(e) => {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
                 log::warn!(target: "sirang::proxy", "HTTP framing handshake failed: {e}");
+                tried.push(client);
+                if tried.len() < max_attempts {
+                    current_client = groups.next_client_excluding(group, &tried);
+                    continue 'send;
+                }
                 metrics.proxy_error();
                 metrics.proxy_request(host_key, group, 502, start.elapsed());
                 return Ok(framed_error(
@@ -561,14 +851,25 @@ async fn proxy_request(
                     b"bad gateway: framing error",
                 ));
             }
+            Err(_) => {
+                log::warn!(target: "sirang::proxy", "HTTP framing handshake timed out");
+                metrics.proxy_error();
+                metrics.proxy_request(host_key, group, 504, start.elapsed());
+                return Ok(framed_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    b"gateway timeout: framing timed out",
+                ));
+            }
         };
         tokio::spawn(async move {
             let _ = conn.await;
         });
 
-        let response = match sender.send_request(outbound).await {
-            Ok(r) => r,
-            Err(e) => {
+        let response = match tokio::time::timeout(request_timeout, sender.send_request(outbound))
+            .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 log::warn!(target: "sirang::proxy", "send_request failed: {e}");
                 metrics.proxy_error();
                 metrics.proxy_request(host_key, group, 502, start.elapsed());
@@ -577,8 +878,17 @@ async fn proxy_request(
                     b"bad gateway: upstream error",
                 ));
             }
+            Err(_) => {
+                log::warn!(target: "sirang::proxy", "upstream send_request timed out group={group}");
+                metrics.proxy_error();
+                metrics.proxy_request(host_key, group, 504, start.elapsed());
+                return Ok(framed_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    b"gateway timeout: upstream timed out",
+                ));
+            }
         };
-        (sender, response)
+        break 'send (client, sender, response);
     };
 
     let status = response.status();
@@ -728,8 +1038,13 @@ async fn setup_quic_server(
     config: &RemoteConfig,
     preferred_tcp_addr: SocketAddr,
 ) -> Result<s2n_quic::Server, Box<dyn Error + Send + Sync + 'static>> {
-    let quic_srv =
-        quic::new_quic_server(config.quic_address, &config.tls_cert, &config.tls_key).await?;
+    let quic_srv = quic::new_quic_server_with_limits(
+        config.quic_address,
+        &config.tls_cert,
+        &config.tls_key,
+        &config.quic_limits,
+    )
+    .await?;
 
     log::info!("QUIC server started on: {}", config.quic_address);
     log::info!("Preferred TCP listen address: {preferred_tcp_addr}");
@@ -744,6 +1059,7 @@ async fn handle_connections(
     shutdown_rx: &mut watch::Receiver<bool>,
     metrics: Metrics,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+    let rate_limiter = Arc::new(AuthRateLimiter::new());
     loop {
         let quic_conn = tokio::select! {
             res = quic_srv.accept() => match res {
@@ -752,6 +1068,7 @@ async fn handle_connections(
             },
             _ = wait_for_shutdown(shutdown_rx) => {
                 log::info!("Global shutdown signal received, exiting...");
+                metrics.set_ready(false);
                 return Ok(());
             }
         };
@@ -759,9 +1076,16 @@ async fn handle_connections(
 
         let cfg = config.clone();
         let client_shutdown = shutdown_rx.clone();
+        let rate_limiter = rate_limiter.clone();
         tokio::spawn(async move {
-            if let Err(e) =
-                handle_client_connection(quic_conn, cfg, preferred_tcp_addr, client_shutdown).await
+            if let Err(e) = handle_client_connection(
+                quic_conn,
+                cfg,
+                preferred_tcp_addr,
+                client_shutdown,
+                rate_limiter,
+            )
+            .await
             {
                 log::warn!("Client session ended with error: {e}");
             }
@@ -774,23 +1098,64 @@ async fn handle_client_connection(
     config: RemoteConfig,
     preferred_tcp_addr: SocketAddr,
     shutdown_rx: watch::Receiver<bool>,
+    rate_limiter: Arc<AuthRateLimiter>,
 ) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-    if let Ok(client_address) = quic_conn.remote_addr() {
-        log::info!("Local client connected from {client_address}");
+    let peer_addr = quic_conn.remote_addr().ok();
+    let peer_ip = peer_addr.map(|a| a.ip());
+    let peer = peer_addr
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "?".into());
+
+    if let Some(addr) = peer_addr {
+        log::info!("Local client connected from {addr}");
     }
 
-    let Some(mut command_stream) = quic_conn.accept_bidirectional_stream().await? else {
+    if rate_limiter.is_blocked(peer_ip) {
+        log::warn!("Rejecting rate-limited legacy client from {peer}");
+        return Err(Box::new(GenericError(
+            "too many authentication failures; try again later".into(),
+        )));
+    }
+
+    let Some(mut command_stream) = tokio::time::timeout(config.handshake_timeout, async {
+        let Some(mut command_stream) = quic_conn.accept_bidirectional_stream().await? else {
+            return Ok::<_, Box<dyn Error + Send + Sync + 'static>>(None);
+        };
+        if let Err(e) =
+            negotiate_connect_auth(&mut command_stream, config.connect_password.as_deref()).await
+        {
+            if config.connect_password.is_some() {
+                rate_limiter.record_failure(peer_ip);
+            }
+            return Err(e);
+        }
+        Ok(Some(command_stream))
+    })
+    .await
+    .map_err(|_| {
+        Box::new(GenericError(format!(
+            "legacy client {peer} timed out during handshake"
+        ))) as Box<dyn Error + Send + Sync + 'static>
+    })??
+    else {
         return Ok(());
     };
 
-    negotiate_connect_auth(&mut command_stream, config.connect_password.as_deref()).await?;
+    rate_limiter.clear(peer_ip);
 
     let (tcp_listener, bound_addr) = setup_tcp_listener(preferred_tcp_addr).await?;
     send_connection_handshake(&mut command_stream, bound_addr).await?;
 
     let (close_tcpwait_sender, mut close_tcpwait_receiver) = mpsc::channel::<()>(1);
 
-    spawn_command_stream_handler(command_stream, close_tcpwait_sender, shutdown_rx);
+    spawn_command_stream_handler(
+        command_stream,
+        peer,
+        config.keepalive_interval,
+        config.keepalive_timeout,
+        close_tcpwait_sender,
+        shutdown_rx,
+    );
 
     handle_tcp_connections(
         tcp_listener,
@@ -803,6 +1168,7 @@ async fn handle_client_connection(
     if let Ok(client_address) = quic_conn.remote_addr() {
         log::debug!("Local client disconnected: {client_address}");
     }
+    quic_conn.close(0u32.into());
 
     Ok(())
 }
@@ -909,11 +1275,17 @@ async fn handle_stream_copy(
 
 fn spawn_command_stream_handler(
     command_stream: BidirectionalStream,
+    peer: String,
+    keepalive_interval: Duration,
+    keepalive_timeout: Duration,
     close_tcpwait_sender: Sender<()>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(handle_command_stream(
         command_stream,
+        peer,
+        keepalive_interval,
+        keepalive_timeout,
         close_tcpwait_sender,
         shutdown_rx,
     ));
@@ -921,30 +1293,38 @@ fn spawn_command_stream_handler(
 
 async fn handle_command_stream(
     mut command_stream: BidirectionalStream,
+    peer: String,
+    keepalive_interval: Duration,
+    keepalive_timeout: Duration,
     close_tcpwait_sender: Sender<()>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    loop {
-        tokio::select! {
-            res = proto::recv_command(&mut command_stream) => match res {
-                Ok(Some(proto::ProtoCommand::Closed)) => {
-                    log::debug!("Local tunnel instance has closed the connection");
-                    if let Err(e) = proto::send_command(&mut command_stream, &proto::ProtoCommand::Ack).await {
-                        log::warn!("Failed to send ACK: {e}");
-                    }
-                    break;
-                }
-                Ok(Some(_)) => {
-                    log::debug!("Received unhandled command");
-                }
-                Ok(None) | Err(_) => break,
-            },
-            _ = wait_for_shutdown(&mut shutdown_rx) => {
-                let _ = proto::send_command(&mut command_stream, &proto::ProtoCommand::Closed).await;
-                break;
-            }
-        }
-    }
+    monitor_control_stream(
+        &mut command_stream,
+        &peer,
+        keepalive_interval,
+        keepalive_timeout,
+        &mut shutdown_rx,
+    )
+    .await;
 
     let _ = close_tcpwait_sender.send(()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_auth_rate_limiter_blocks_and_clears() {
+        let rl = AuthRateLimiter::new();
+        let ip = Some("192.0.2.10".parse().unwrap());
+        assert!(!rl.is_blocked(ip));
+        for _ in 0..MAX_AUTH_FAILURES_PER_WINDOW {
+            rl.record_failure(ip);
+        }
+        assert!(rl.is_blocked(ip));
+        rl.clear(ip);
+        assert!(!rl.is_blocked(ip));
+    }
 }

@@ -24,6 +24,15 @@ pub(crate) async fn ensure_tls_cert(
         return Ok(());
     }
 
+    if !config.insecure_fetch_cert {
+        log::debug!("Using host system root CA store for TLS verification");
+        return Ok(());
+    }
+
+    log::warn!(
+        "Using insecure plaintext TCP certificate fetch from QUIC port + 1; prefer a public CA cert or --ca-cert in production"
+    );
+
     let cache_path = config.cert_cache_path.clone().unwrap_or_else(|| {
         cert::cert_cache_path(&config.remote_host, config.remote_quic_server_addr.port())
     });
@@ -41,12 +50,23 @@ pub(crate) async fn ensure_tls_cert(
 pub(crate) async fn setup_quic_connection(
     config: &LocalConfig,
 ) -> Result<Connection, Box<dyn Error + Send + Sync + 'static>> {
-    let mut quic_conn = quic::new_quic_connection(
-        config.remote_quic_server_addr,
-        &config.tls_cert,
-        &config.remote_host,
+    let cert_opt = (!config.tls_cert.is_empty()).then_some(config.tls_cert.as_str());
+    let mut quic_conn = tokio::time::timeout(
+        config.connect_timeout,
+        quic::new_quic_connection_with_limits(
+            config.remote_quic_server_addr,
+            cert_opt,
+            &config.remote_host,
+            &config.quic_limits,
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| {
+        Box::new(crate::errors::GenericError(format!(
+            "Timed out establishing QUIC connection to {} ({})",
+            config.remote_host, config.remote_quic_server_addr
+        ))) as Box<dyn Error + Send + Sync + 'static>
+    })??;
 
     quic_conn.keep_alive(true)?;
     log::info!(

@@ -202,6 +202,18 @@ impl TunnelGroups {
         self.inner.configs.keys().cloned().collect()
     }
 
+    pub fn has_group(&self, group: &str) -> bool {
+        self.inner.configs.contains_key(group)
+    }
+
+    pub fn client_count(&self, group: &str) -> usize {
+        self.inner
+            .clients
+            .get(group)
+            .map(|pool| pool.entries.read().unwrap().len())
+            .unwrap_or(0)
+    }
+
     pub fn resolve_group(&self, host: &str) -> Option<&str> {
         let host = strip_host_port(host);
         if host.bytes().all(|b| !b.is_ascii_uppercase()) {
@@ -261,12 +273,26 @@ impl TunnelGroups {
     }
 
     pub async fn register(&self, group: &str, conn: SharedConnection) -> Result<(), String> {
+        self.register_with_limit(group, conn, usize::MAX).await
+    }
+
+    pub async fn register_with_limit(
+        &self,
+        group: &str,
+        conn: SharedConnection,
+        max_clients: usize,
+    ) -> Result<(), String> {
         let pool = self
             .inner
             .clients
             .get(group)
             .ok_or_else(|| format!("unknown tunnel group {group:?}"))?;
         let mut entries = pool.entries.write().unwrap();
+        if entries.len() >= max_clients {
+            return Err(format!(
+                "tunnel group {group:?} reached max clients limit ({max_clients})"
+            ));
+        }
         entries.push(conn);
         log::info!(
             "Client registered on group {group} ({} active)",
@@ -299,6 +325,31 @@ impl TunnelGroups {
         }
         let i = pool.next.fetch_add(1, Ordering::Relaxed) % len;
         Some(entries[i].clone())
+    }
+
+    /// Pick the next round-robin client in `group`, skipping any clients in `exclude`.
+    pub fn next_client_excluding(
+        &self,
+        group: &str,
+        exclude: &[SharedConnection],
+    ) -> Option<SharedConnection> {
+        if exclude.is_empty() {
+            return self.next_client(group);
+        }
+        let pool = self.inner.clients.get(group)?;
+        let entries = pool.entries.read().unwrap();
+        let len = entries.len();
+        if len == 0 {
+            return None;
+        }
+        let start = pool.next.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let candidate = &entries[(start + offset) % len];
+            if !exclude.iter().any(|c| Arc::ptr_eq(c, candidate)) {
+                return Some(candidate.clone());
+            }
+        }
+        None
     }
 }
 
