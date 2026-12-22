@@ -11,9 +11,10 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::client::conn::http1 as client_http1;
+use hyper::header::{HeaderMap, CONNECTION, CONTENT_TYPE, UPGRADE};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
-use hyper::{Request, Response};
+use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use s2n_quic::stream::BidirectionalStream;
 use std::error::Error;
@@ -80,6 +81,17 @@ impl LocalHttpPool {
     }
 
     async fn connect(&self) -> Result<client_http1::SendRequest<LocalBody>, String> {
+        self.connect_inner(false).await
+    }
+
+    async fn connect_for_upgrade(&self) -> Result<client_http1::SendRequest<LocalBody>, String> {
+        self.connect_inner(true).await
+    }
+
+    async fn connect_inner(
+        &self,
+        with_upgrades: bool,
+    ) -> Result<client_http1::SendRequest<LocalBody>, String> {
         let stream = tokio::time::timeout(self.connect_timeout, TcpStream::connect(self.addr))
             .await
             .map_err(|_| format!("Timed out connecting to local address {}", self.addr))?
@@ -99,11 +111,19 @@ impl LocalHttpPool {
         .map_err(|_| format!("HTTP handshake with local {} timed out", self.addr))?
         .map_err(|e| format!("HTTP handshake with local failed: {e}"))?;
 
-        tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                log::debug!("Local HTTP connection closed with error: {e}");
-            }
-        });
+        if with_upgrades {
+            tokio::spawn(async move {
+                if let Err(e) = conn.with_upgrades().await {
+                    log::debug!("Local upgraded HTTP connection closed with error: {e}");
+                }
+            });
+        } else {
+            tokio::spawn(async move {
+                if let Err(e) = conn.await {
+                    log::debug!("Local HTTP connection closed with error: {e}");
+                }
+            });
+        }
 
         Ok(sender)
     }
@@ -471,6 +491,7 @@ async fn handle_http_tunnel(
         .timer(TokioTimer::new())
         .header_read_timeout(LOCAL_HEADER_READ_TIMEOUT)
         .serve_connection(io, service)
+        .with_upgrades()
         .await
     {
         log::debug!("HTTP connection on tunnel ended: {e}");
@@ -573,11 +594,42 @@ impl Body for LocalRespBody {
     }
 }
 
+#[inline]
+fn is_upgrade_request(headers: &HeaderMap) -> bool {
+    if !headers.contains_key(UPGRADE) {
+        return false;
+    }
+    headers.get_all(CONNECTION).iter().any(|val| {
+        val.to_str().is_ok_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        })
+    })
+}
+
+#[inline]
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let b = ct.as_bytes();
+            b.len() >= 17 && b[..17].eq_ignore_ascii_case(b"text/event-stream")
+        })
+}
+
 async fn proxy_http(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     http_pool: Arc<LocalHttpPool>,
     print_requests: bool,
 ) -> Result<Response<LocalRespBody>, std::io::Error> {
+    let is_upgrade = is_upgrade_request(req.headers());
+    let tunnel_upgrade = if is_upgrade {
+        Some(hyper::upgrade::on(&mut req))
+    } else {
+        None
+    };
+
     let log_meta = if log::log_enabled!(log::Level::Info) {
         Some((req.method().clone(), req.uri().clone()))
     } else {
@@ -585,7 +637,7 @@ async fn proxy_http(
     };
 
     let (parts, body) = req.into_parts();
-    let outbound_body = if print_requests {
+    let outbound_body = if print_requests && !is_upgrade {
         let body_bytes = if body.is_end_stream() {
             Bytes::new()
         } else {
@@ -596,7 +648,10 @@ async fn proxy_http(
         };
         display_http_request(&parts, &body_bytes);
         LocalBody::Full(Full::new(body_bytes))
-    } else if body.is_end_stream() {
+    } else if body.is_end_stream() || is_upgrade {
+        if print_requests {
+            display_http_request(&parts, &Bytes::new());
+        }
         LocalBody::Full(Full::new(Bytes::new()))
     } else if body
         .size_hint()
@@ -613,28 +668,75 @@ async fn proxy_http(
         LocalBody::Incoming(body)
     };
 
-    let (sender, response) = send_to_local(Request::from_parts(parts, outbound_body), &http_pool)
-        .await
-        .map_err(std::io::Error::other)?;
+    let (sender, mut response) = if is_upgrade {
+        let mut s = http_pool
+            .connect_for_upgrade()
+            .await
+            .map_err(std::io::Error::other)?;
+        let resp = s
+            .send_request(Request::from_parts(parts, outbound_body))
+            .await
+            .map_err(|e| std::io::Error::other(format!("Failed to send upgrade to local: {e}")))?;
+        (s, resp)
+    } else {
+        send_to_local(Request::from_parts(parts, outbound_body), &http_pool)
+            .await
+            .map_err(std::io::Error::other)?
+    };
+
+    // Splice upgraded bidirectional streams (WebSockets / 101 Switching Protocols).
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        if let Some(tunnel_up) = tunnel_upgrade {
+            let backend_up = hyper::upgrade::on(&mut response);
+            tokio::spawn(async move {
+                match tokio::try_join!(tunnel_up, backend_up) {
+                    Ok((t_up, b_up)) => {
+                        let mut t = TokioIo::new(t_up);
+                        let mut b = TokioIo::new(b_up);
+                        if let Err(e) = tokio::io::copy_bidirectional(&mut t, &mut b).await {
+                            log::debug!("Local upgraded stream ended: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        log::debug!("Local upgrade splice failed: {e}");
+                    }
+                }
+            });
+        }
+        let (res_parts, _) = response.into_parts();
+        if let Some((method, uri)) = log_meta {
+            log::info!("HTTP {} {} -> 101 (upgrade)", method, uri);
+        }
+        return Ok(Response::from_parts(
+            res_parts,
+            LocalRespBody::Full(Full::new(Bytes::new())),
+        ));
+    }
 
     let (mut res_parts, res_body) = response.into_parts();
     // Keep the QUIC stream alive even if the local backend replied with Connection: close.
     res_parts.headers.remove(hyper::header::CONNECTION);
+    let force_stream = is_event_stream(&res_parts.headers);
 
     let (res_len, out_body) = if res_body.is_end_stream() {
-        http_pool.put(sender);
+        if !is_upgrade {
+            http_pool.put(sender);
+        }
         (0usize, LocalRespBody::Full(Full::new(Bytes::new())))
-    } else if res_body
-        .size_hint()
-        .exact()
-        .is_some_and(|n| n <= INLINE_BODY_MAX_BYTES)
+    } else if !force_stream
+        && res_body
+            .size_hint()
+            .exact()
+            .is_some_and(|n| n <= INLINE_BODY_MAX_BYTES)
     {
         let res_bytes = res_body
             .collect()
             .await
             .map_err(|e| std::io::Error::other(format!("Failed to read response body: {e}")))?
             .to_bytes();
-        http_pool.put(sender);
+        if !is_upgrade {
+            http_pool.put(sender);
+        }
         let len = res_bytes.len();
         (len, LocalRespBody::Full(Full::new(res_bytes)))
     } else {
@@ -643,7 +745,7 @@ async fn proxy_http(
             len,
             LocalRespBody::Streamed {
                 inner: res_body,
-                sender: Some(sender),
+                sender: if is_upgrade { None } else { Some(sender) },
                 pool: http_pool,
             },
         )

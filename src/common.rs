@@ -6,6 +6,71 @@ pub enum TunnelType {
     Reverse,
 }
 
+/// Output format for process logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+struct JsonLogger {
+    max_level: log::LevelFilter,
+}
+
+/// Format a log record into a single JSON line (newline-delimited JSON).
+pub fn format_json_log_line(ts_ms: u128, level: &str, target: &str, msg: &str) -> String {
+    serde_json::json!({
+        "ts_ms": ts_ms,
+        "level": level,
+        "target": target,
+        "msg": msg,
+    })
+    .to_string()
+}
+
+impl log::Log for JsonLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= self.max_level
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let msg = format!("{}", record.args());
+        let line = format_json_log_line(ts_ms, record.level().as_str(), record.target(), &msg);
+        eprintln!("{line}");
+    }
+
+    fn flush(&self) {}
+}
+
+/// Initialize global logging in either human-readable text mode or structured JSON mode.
+pub fn init_logging(format: LogFormat, debug: bool) {
+    let level = if debug {
+        log::LevelFilter::Trace
+    } else {
+        log::LevelFilter::Info
+    };
+    match format {
+        LogFormat::Text => {
+            let mut log_builder = colog::default_builder();
+            log_builder.filter_level(level);
+            log_builder.init();
+        }
+        LogFormat::Json => {
+            let logger = Box::leak(Box::new(JsonLogger { max_level: level }));
+            if log::set_logger(logger).is_ok() {
+                log::set_max_level(level);
+            }
+        }
+    }
+}
+
 /// Wait for either `Ctrl-C` (`SIGINT`) or Unix `SIGTERM`.
 pub async fn shutdown_signal() {
     #[cfg(unix)]
@@ -429,6 +494,18 @@ pub mod proto {
             assert_eq!(DEFAULT_BUFSIZE, 1024 * 128);
             assert_eq!(TunnelType::Forward, TunnelType::Forward);
             assert_ne!(TunnelType::Forward, TunnelType::Reverse);
+
+            let line = super::super::format_json_log_line(
+                1_700_000_000_123,
+                "INFO",
+                "sirang::proxy",
+                "GET / \"quoted\"\nline",
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(parsed["level"], "INFO");
+            assert_eq!(parsed["target"], "sirang::proxy");
+            assert_eq!(parsed["msg"], "GET / \"quoted\"\nline");
+            assert_eq!(parsed["ts_ms"], 1_700_000_000_123u64);
         }
     }
 }

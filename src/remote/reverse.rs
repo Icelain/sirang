@@ -1,6 +1,7 @@
 use super::config::{IpNet, RemoteConfig};
 use super::groups::{strip_host_port, SharedConnection, TunnelBody, TunnelClient, TunnelGroups};
-use super::metrics::{self, Metrics};
+use super::jwt::JwtVerifier;
+use super::metrics::{self, AdminContext, Metrics};
 use crate::{
     cert,
     common::{proto, wait_for_shutdown},
@@ -11,18 +12,23 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::client::conn::http1 as client_http1;
-use hyper::header::{HeaderName, HeaderValue, CONNECTION, HOST, VIA};
-use hyper::server::conn::http1 as server_http1;
+use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, HOST, UPGRADE, VIA};
+use hyper::server::conn::{http1 as server_http1, http2 as server_http2};
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper::{Request, Response, StatusCode, Version};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto as server_auto;
 use s2n_quic::stream::BidirectionalStream;
 use std::{
+    cell::Cell,
     collections::HashMap,
     error::Error,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -41,6 +47,57 @@ const MAX_TRACKED_AUTH_IPS: usize = 8192;
 static X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 static X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 static X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+static THREAD_PREFIX_SEQ: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static LOCAL_REQ_ID: Cell<u64> = Cell::new(
+        THREAD_PREFIX_SEQ.fetch_add(1, Ordering::Relaxed) << 40
+    );
+}
+
+#[inline]
+fn next_request_id() -> HeaderValue {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let id = LOCAL_REQ_ID.with(|c| {
+        let v = c.get();
+        c.set(v.wrapping_add(1));
+        v
+    });
+    let mut buf = [0u8; 19];
+    buf[0] = b's';
+    buf[1] = b'r';
+    buf[2] = b'-';
+    for i in 0..16 {
+        let nibble = ((id >> (60 - i * 4)) & 0x0f) as usize;
+        buf[3 + i] = HEX[nibble];
+    }
+    HeaderValue::from_bytes(&buf).unwrap()
+}
+
+#[inline]
+fn is_upgrade_request(headers: &HeaderMap) -> bool {
+    if !headers.contains_key(UPGRADE) {
+        return false;
+    }
+    headers.get_all(CONNECTION).iter().any(|val| {
+        val.to_str().is_ok_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        })
+    })
+}
+
+#[inline]
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let b = ct.as_bytes();
+            b.len() >= 17 && b[..17].eq_ignore_ascii_case(b"text/event-stream")
+        })
+}
 
 /// Bounded per-IP auth failure tracker to throttle brute-force AUTH/REGISTER attempts.
 struct AuthRateLimiter {
@@ -111,9 +168,21 @@ pub async fn reverse_remote_with_shutdown(
         cert::serve_cert(config.cert_listen_addr(), config.tls_cert.clone()).await?;
     }
 
+    if let (Some(ref groups), Some(ref secret)) = (&config.tunnel_groups, &config.jwt_secret) {
+        groups.set_jwt_verifier(JwtVerifier::new_hs256(secret.as_bytes()));
+        log::info!("HS256 JWT registration auth enabled");
+    }
+
     let metrics = Metrics::new();
     if let Some(mgmt) = config.management_address {
-        metrics::serve_management(mgmt, metrics.clone()).await?;
+        let admin = config.admin_token.as_ref().and_then(|token| {
+            config.tunnel_groups.as_ref().map(|groups| AdminContext {
+                groups: groups.clone(),
+                groups_path: config.groups_path.clone(),
+                admin_token: token.clone(),
+            })
+        });
+        metrics::serve_management_with_admin(mgmt, metrics.clone(), admin).await?;
     }
 
     match (&config.http_address, &config.tunnel_groups) {
@@ -151,11 +220,46 @@ async fn run_group_http_mode(
     .await?;
 
     log::info!("QUIC tunnel listener on {}", config.quic_address);
-    log::info!("HTTP reverse-proxy listener on {http_addr}");
+    log::info!("HTTP reverse-proxy listener on {http_addr} (HTTP/1.1 + HTTP/2 + WebSockets)");
     if let Some(ref path) = config.groups_path {
         log::info!("Loaded tunnel groups from {}", path.display());
     }
     log::info!("Tunnel groups: {:?}", groups.group_names());
+
+    // Hot-reload groups YAML on Unix SIGHUP when `--groups` is configured.
+    #[cfg(unix)]
+    if let Some(reload_path) = config.groups_path.clone() {
+        let groups_reload = groups.clone();
+        let metrics_reload = metrics.clone();
+        let mut hup_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{signal, SignalKind};
+            let Ok(mut hup) = signal(SignalKind::hangup()) else {
+                return;
+            };
+            loop {
+                tokio::select! {
+                    Some(()) = hup.recv() => {
+                        match groups_reload.reload_from_file_with_counts(&reload_path) {
+                            Ok((s, removed_counts)) => {
+                                for (grp, n) in removed_counts {
+                                    for _ in 0..n {
+                                        metrics_reload.client_unregistered(&grp);
+                                    }
+                                }
+                                log::info!(
+                                    "SIGHUP hot-reloaded {}: added={} updated={} removed={} total={}",
+                                    reload_path.display(), s.added, s.updated, s.removed, s.total_groups
+                                );
+                            }
+                            Err(e) => log::error!("SIGHUP reload failed: {e}"),
+                        }
+                    }
+                    _ = wait_for_shutdown(&mut hup_shutdown) => break,
+                }
+            }
+        });
+    }
 
     let groups_accept = groups.clone();
     let metrics_accept = metrics.clone();
@@ -358,6 +462,7 @@ async fn handle_group_registration(
         .register_with_limit(&group, shared.clone(), config.max_clients_per_group)
         .await
     {
+        groups.prune_if_empty_dynamic(&group);
         metrics.registration(&group, "error");
         let _ = proto::send_command(&mut reg_stream, &proto::ProtoCommand::RegisterErr(e.clone()))
             .await;
@@ -495,32 +600,91 @@ async fn serve_http_proxy(
         let groups = groups.clone();
         let metrics = metrics.clone();
         let trusted_proxy = trusted_proxies.iter().any(|net| net.contains(peer.ip()));
-        let peer_ip = peer.ip();
+        let peer_ip_str: Arc<str> = Arc::from(peer.ip().to_string());
+        let peer_ip_hdr = HeaderValue::from_str(&peer_ip_str).unwrap();
         tokio::spawn(async move {
             let _permit = permit;
+            // Peek the first 4 bytes once per TCP connection to dispatch directly to
+            // native HTTP/1.1 or HTTP/2 without per-read Rewind/auto wrapper overhead.
+            let mut prefix = [0u8; 4];
+            let peeked =
+                tokio::time::timeout(header_read_timeout, stream.peek(&mut prefix)).await;
+            let n = match peeked {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => return,
+            };
+
             let io = TokioIo::new(stream);
             let svc = service_fn(move |req| {
                 let groups = groups.clone();
                 let metrics = metrics.clone();
+                let peer_ip_str = peer_ip_str.clone();
+                let peer_ip_hdr = peer_ip_hdr.clone();
                 async move {
-                    proxy_request(req, groups, metrics, peer_ip, trusted_proxy, request_timeout)
-                        .await
+                    proxy_request(
+                        req,
+                        groups,
+                        metrics,
+                        peer_ip_str,
+                        peer_ip_hdr,
+                        trusted_proxy,
+                        request_timeout,
+                    )
+                    .await
                 }
             });
-            // Preserve header case, enforce header read timeout, and use tuned HTTP/1 framing.
-            if let Err(e) = server_http1::Builder::new()
-                .keep_alive(true)
-                .preserve_header_case(true)
-                .title_case_headers(false)
-                .max_buf_size(256 * 1024)
-                .writev(true)
-                .pipeline_flush(true)
-                .timer(TokioTimer::new())
-                .header_read_timeout(header_read_timeout)
-                .serve_connection(io, svc)
-                .await
-            {
-                log::debug!("HTTP connection from {peer} ended: {e}");
+
+            if n >= 4 && &prefix == b"PRI " {
+                let mut h2 = server_http2::Builder::new(TokioExecutor::new());
+                h2.initial_stream_window_size(2 * 1024 * 1024)
+                    .initial_connection_window_size(8 * 1024 * 1024)
+                    .max_concurrent_streams(256)
+                    .keep_alive_interval(Duration::from_secs(20))
+                    .keep_alive_timeout(Duration::from_secs(10))
+                    .timer(TokioTimer::new());
+                if let Err(e) = h2.serve_connection(io, svc).await {
+                    log::debug!("HTTP/2 connection from {peer} ended: {e}");
+                }
+            } else if n >= 4 {
+                if let Err(e) = server_http1::Builder::new()
+                    .keep_alive(true)
+                    .preserve_header_case(true)
+                    .title_case_headers(false)
+                    .max_buf_size(256 * 1024)
+                    .writev(true)
+                    .pipeline_flush(true)
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(header_read_timeout)
+                    .serve_connection(io, svc)
+                    .with_upgrades()
+                    .await
+                {
+                    log::debug!("HTTP/1 connection from {peer} ended: {e}");
+                }
+            } else {
+                // Fallback for fragmented initial TCP packets (< 4 bytes).
+                let mut builder = server_auto::Builder::new(TokioExecutor::new());
+                builder
+                    .http1()
+                    .keep_alive(true)
+                    .preserve_header_case(true)
+                    .title_case_headers(false)
+                    .max_buf_size(256 * 1024)
+                    .writev(true)
+                    .pipeline_flush(true)
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(header_read_timeout);
+                builder
+                    .http2()
+                    .initial_stream_window_size(2 * 1024 * 1024)
+                    .initial_connection_window_size(8 * 1024 * 1024)
+                    .max_concurrent_streams(256)
+                    .keep_alive_interval(Duration::from_secs(20))
+                    .keep_alive_timeout(Duration::from_secs(10))
+                    .timer(TokioTimer::new());
+                if let Err(e) = builder.serve_connection_with_upgrades(io, svc).await {
+                    log::debug!("HTTP auto connection from {peer} ended: {e}");
+                }
             }
         });
     }
@@ -624,19 +788,23 @@ fn full_body(bytes: Bytes) -> ProxyBody {
     ProxyBody::Full(Full::new(bytes))
 }
 
-/// Proxy an inbound HTTP/1 request onto a tunnel client using pooled HTTP/1 over QUIC.
+/// Proxy an inbound HTTP/1.1 or HTTP/2 request onto a tunnel client using pooled HTTP/1 over QUIC
+/// (or a dedicated QUIC stream with upgrade splicing for WebSockets / 101 Switching Protocols).
 async fn proxy_request(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     groups: TunnelGroups,
     metrics: Metrics,
-    peer_ip: IpAddr,
+    peer_ip_str: Arc<str>,
+    peer_ip_hdr: HeaderValue,
     trusted_proxy: bool,
     request_timeout: Duration,
 ) -> Result<Response<ProxyBody>, std::io::Error> {
     let _inflight = metrics.track_inflight();
     let start = Instant::now();
+    let is_h2 = req.version() == Version::HTTP_2;
+    let is_upgrade = !is_h2 && is_upgrade_request(req.headers());
 
-    // Only trust X-Forwarded-Host when the TCP peer is an explicitly configured trusted proxy.
+    // Extract routing host: X-Forwarded-Host (trusted proxies only) -> Host header -> HTTP/2 :authority.
     let host_hdr = if trusted_proxy {
         req.headers()
             .get(&X_FORWARDED_HOST)
@@ -645,30 +813,47 @@ async fn proxy_request(
     } else {
         req.headers().get(HOST).cloned()
     };
+    let authority_str = if host_hdr.is_none() {
+        req.uri().authority().map(|a| a.as_str().to_string())
+    } else {
+        None
+    };
     let host_key = host_hdr
         .as_ref()
         .and_then(|v| v.to_str().ok())
+        .or(authority_str.as_deref())
         .map(strip_host_port)
         .unwrap_or("");
 
-    let Some(group) = groups.resolve_group(host_key) else {
+    let Some((group_arc, first_client_opt, active_count)) = groups.resolve_and_pick(host_key)
+    else {
         log::debug!(target: "sirang::proxy", "unknown host host={host_key}");
         // Bucket unknown hosts under a fixed label to prevent metric cardinality DoS.
         metrics.proxy_request(metrics::UNKNOWN_LABEL, "_", 502, start.elapsed());
         return Ok(framed_error(
             StatusCode::BAD_GATEWAY,
             b"bad gateway: unknown host",
+            is_h2,
         ));
     };
+    let group = group_arc.as_ref();
 
-    let max_attempts = groups.client_count(group).clamp(1, 3);
-    let Some(first_client) = groups.next_client(group) else {
+    let max_attempts = active_count.clamp(1, 3);
+    let Some(first_client) = first_client_opt else {
         log::debug!(target: "sirang::proxy", "no clients group={group} host={host_key}");
         metrics.proxy_request(host_key, group, 502, start.elapsed());
         return Ok(framed_error(
             StatusCode::BAD_GATEWAY,
             b"bad gateway: no tunnel clients",
+            is_h2,
         ));
+    };
+
+    // Register inbound upgrade listener BEFORE `req.into_parts()`.
+    let inbound_upgrade = if is_upgrade {
+        Some(hyper::upgrade::on(&mut req))
+    } else {
+        None
     };
 
     let log_proxy = log::log_enabled!(target: "sirang::proxy", log::Level::Info);
@@ -680,25 +865,55 @@ async fn proxy_request(
     };
     let (mut parts, body) = req.into_parts();
 
-    // Strip hop-by-hop headers before framing onto the tunnel.
-    strip_hop_by_hop(&mut parts.headers);
+    // Translate HTTP/2 requests cleanly to HTTP/1.1 for the tunnel hop.
+    if is_h2 {
+        parts.version = Version::HTTP_11;
+        if !parts.headers.contains_key(HOST) {
+            if let Some(auth) = parts.uri.authority() {
+                if let Ok(hv) = HeaderValue::from_str(auth.as_str()) {
+                    parts.headers.insert(HOST, hv);
+                }
+            }
+        }
+        if let Some(pq) = parts.uri.path_and_query() {
+            if let Ok(origin_uri) = hyper::Uri::try_from(pq.as_str()) {
+                parts.uri = origin_uri;
+            }
+        }
+    }
+
+    // Strip hop-by-hop headers (preserving Upgrade / Connection: upgrade for WebSocket upgrades).
+    strip_hop_by_hop(&mut parts.headers, is_upgrade);
     parts
         .headers
         .append(VIA, HeaderValue::from_static("1.1 sirang"));
 
-    // Sanitize / set X-Forwarded-* headers based on trusted proxy status.
-    let peer_ip_str = peer_ip.to_string();
+    // Propagate or generate a zero-alloc X-Request-Id header.
+    let req_id = match parts.headers.get(&X_REQUEST_ID) {
+        Some(existing) => existing.clone(),
+        None => {
+            let id = next_request_id();
+            parts.headers.insert(X_REQUEST_ID.clone(), id.clone());
+            id
+        }
+    };
+
+    // Sanitize / set X-Forwarded-* headers based on trusted proxy status (zero-alloc for untrusted).
     if trusted_proxy {
-        let xff_val = match parts
+        match parts
             .headers
             .get(&X_FORWARDED_FOR)
             .and_then(|v| v.to_str().ok())
         {
-            Some(existing) if !existing.is_empty() => format!("{existing}, {peer_ip_str}"),
-            _ => peer_ip_str,
-        };
-        if let Ok(val) = HeaderValue::from_str(&xff_val) {
-            parts.headers.insert(X_FORWARDED_FOR.clone(), val);
+            Some(existing) if !existing.is_empty() => {
+                let xff_val = format!("{existing}, {peer_ip_str}");
+                if let Ok(val) = HeaderValue::from_str(&xff_val) {
+                    parts.headers.insert(X_FORWARDED_FOR.clone(), val);
+                }
+            }
+            _ => {
+                parts.headers.insert(X_FORWARDED_FOR.clone(), peer_ip_hdr);
+            }
         }
         if !parts.headers.contains_key(&X_FORWARDED_PROTO) {
             parts
@@ -707,17 +922,17 @@ async fn proxy_request(
         }
     } else {
         parts.headers.remove(&X_FORWARDED_HOST);
-        if let Ok(val) = HeaderValue::from_str(&peer_ip_str) {
-            parts.headers.insert(X_FORWARDED_FOR.clone(), val);
-        }
+        parts.headers.insert(X_FORWARDED_FOR.clone(), peer_ip_hdr);
         parts
             .headers
             .insert(X_FORWARDED_PROTO.clone(), HeaderValue::from_static("http"));
     }
 
     // Fast path for empty or small known-size request bodies; stream larger/chunked bodies.
-    let outbound_body = if body.is_end_stream() {
-        parts.headers.remove(hyper::header::CONTENT_LENGTH);
+    let outbound_body = if body.is_end_stream() || is_upgrade {
+        if !is_upgrade {
+            parts.headers.remove(hyper::header::CONTENT_LENGTH);
+        }
         TunnelBody::Full(Full::new(Bytes::new()))
     } else if body
         .size_hint()
@@ -748,45 +963,52 @@ async fn proxy_request(
 
     // Send with automatic failover across healthy clients in the group if opening
     // a tunnel stream / handshake fails before any request bytes are transmitted.
-    let mut tried: Vec<SharedConnection> = Vec::with_capacity(max_attempts);
+    // Lazily allocated (`Vec::new()`) so the 99.99% first-attempt path does zero heap allocs.
+    let mut tried: Vec<SharedConnection> = Vec::new();
     let mut current_client = Some(first_client);
-    let (client, sender, response) = 'send: loop {
+    let (client, sender, mut response) = 'send: loop {
         let Some(client) = current_client.take() else {
             metrics.proxy_error();
             metrics.proxy_request(host_key, group, 502, start.elapsed());
             return Ok(framed_error(
                 StatusCode::BAD_GATEWAY,
                 b"bad gateway: no healthy tunnel clients",
+                is_h2,
             ));
         };
 
-        // Fast path: reuse an idle keep-alive HTTP/1 QUIC stream to this tunnel client.
-        if let Some(mut pooled) = client.take_http_sender() {
-            if pooled.ready().await.is_ok() {
-                match tokio::time::timeout(request_timeout, pooled.try_send_request(outbound)).await
-                {
-                    Ok(Ok(r)) => break 'send (client, pooled, r),
-                    Ok(Err(mut e)) => {
-                        if let Some(orig) = e.take_message() {
-                            outbound = orig;
-                        } else {
-                            log::warn!(target: "sirang::proxy", "pooled send_request failed");
+        // Fast path: reuse an idle keep-alive HTTP/1 QUIC stream (skipped for upgrade requests).
+        if !is_upgrade {
+            if let Some(mut pooled) = client.take_http_sender() {
+                if pooled.ready().await.is_ok() {
+                    match tokio::time::timeout(request_timeout, pooled.try_send_request(outbound))
+                        .await
+                    {
+                        Ok(Ok(r)) => break 'send (client, pooled, r),
+                        Ok(Err(mut e)) => {
+                            if let Some(orig) = e.take_message() {
+                                outbound = orig;
+                            } else {
+                                log::warn!(target: "sirang::proxy", "pooled send_request failed");
+                                metrics.proxy_error();
+                                metrics.proxy_request(host_key, group, 502, start.elapsed());
+                                return Ok(framed_error(
+                                    StatusCode::BAD_GATEWAY,
+                                    b"bad gateway: upstream error",
+                                    is_h2,
+                                ));
+                            }
+                        }
+                        Err(_) => {
+                            log::warn!(target: "sirang::proxy", "upstream request timed out group={group}");
                             metrics.proxy_error();
-                            metrics.proxy_request(host_key, group, 502, start.elapsed());
+                            metrics.proxy_request(host_key, group, 504, start.elapsed());
                             return Ok(framed_error(
-                                StatusCode::BAD_GATEWAY,
-                                b"bad gateway: upstream error",
+                                StatusCode::GATEWAY_TIMEOUT,
+                                b"gateway timeout: upstream timed out",
+                                is_h2,
                             ));
                         }
-                    }
-                    Err(_) => {
-                        log::warn!(target: "sirang::proxy", "upstream request timed out group={group}");
-                        metrics.proxy_error();
-                        metrics.proxy_request(host_key, group, 504, start.elapsed());
-                        return Ok(framed_error(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            b"gateway timeout: upstream timed out",
-                        ));
                     }
                 }
             }
@@ -811,6 +1033,7 @@ async fn proxy_request(
                     return Ok(framed_error(
                         StatusCode::BAD_GATEWAY,
                         b"bad gateway: tunnel stream error",
+                        is_h2,
                     ));
                 }
                 Err(_) => {
@@ -820,6 +1043,7 @@ async fn proxy_request(
                     return Ok(framed_error(
                         StatusCode::GATEWAY_TIMEOUT,
                         b"gateway timeout: tunnel stream timed out",
+                        is_h2,
                     ));
                 }
             }
@@ -849,6 +1073,7 @@ async fn proxy_request(
                 return Ok(framed_error(
                     StatusCode::BAD_GATEWAY,
                     b"bad gateway: framing error",
+                    is_h2,
                 ));
             }
             Err(_) => {
@@ -858,12 +1083,19 @@ async fn proxy_request(
                 return Ok(framed_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     b"gateway timeout: framing timed out",
+                    is_h2,
                 ));
             }
         };
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        if is_upgrade {
+            tokio::spawn(async move {
+                let _ = conn.with_upgrades().await;
+            });
+        } else {
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+        }
 
         let response = match tokio::time::timeout(request_timeout, sender.send_request(outbound))
             .await
@@ -876,6 +1108,7 @@ async fn proxy_request(
                 return Ok(framed_error(
                     StatusCode::BAD_GATEWAY,
                     b"bad gateway: upstream error",
+                    is_h2,
                 ));
             }
             Err(_) => {
@@ -885,6 +1118,7 @@ async fn proxy_request(
                 return Ok(framed_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     b"gateway timeout: upstream timed out",
+                    is_h2,
                 ));
             }
         };
@@ -892,16 +1126,57 @@ async fn proxy_request(
     };
 
     let status = response.status();
+
+    // Handle 101 Switching Protocols (WebSocket / HTTP upgrade) by splicing upgraded byte streams.
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        if let Some(inbound_up) = inbound_upgrade {
+            let upstream_up = hyper::upgrade::on(&mut response);
+            tokio::spawn(async move {
+                match tokio::try_join!(inbound_up, upstream_up) {
+                    Ok((client_up, tunnel_up)) => {
+                        let mut c = TokioIo::new(client_up);
+                        let mut t = TokioIo::new(tunnel_up);
+                        if let Err(e) = tokio::io::copy_bidirectional(&mut c, &mut t).await {
+                            log::debug!(target: "sirang::proxy", "upgraded stream ended: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        log::debug!(target: "sirang::proxy", "upgrade handshake failed: {e}");
+                    }
+                }
+            });
+        }
+        let (mut res_parts, _) = response.into_parts();
+        strip_hop_by_hop(&mut res_parts.headers, true);
+        res_parts
+            .headers
+            .append(VIA, HeaderValue::from_static("1.1 sirang"));
+        res_parts.headers.insert(X_REQUEST_ID.clone(), req_id);
+        let elapsed = start.elapsed();
+        metrics.proxy_request(host_key, group, status.as_u16(), elapsed);
+        if let Some((method, uri)) = log_meta {
+            log::info!(
+                target: "sirang::proxy",
+                "{method} {uri} host={host_key} group={group} status=101 upgrade=true latency_ms={:.2}",
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
+        return Ok(Response::from_parts(res_parts, full_body(Bytes::new())));
+    }
+
     let (mut res_parts, res_body) = response.into_parts();
 
-    strip_hop_by_hop(&mut res_parts.headers);
+    strip_hop_by_hop(&mut res_parts.headers, false);
     let body_forbidden = status.is_informational()
         || status == StatusCode::NO_CONTENT
         || status == StatusCode::NOT_MODIFIED
         || is_head;
+    let force_stream = is_event_stream(&res_parts.headers);
 
     let (body_len, out_body) = if res_body.is_end_stream() {
-        client.put_http_sender(sender);
+        if !is_upgrade {
+            client.put_http_sender(sender);
+        }
         if body_forbidden {
             res_parts.headers.remove(hyper::header::CONTENT_LENGTH);
         } else {
@@ -910,10 +1185,11 @@ async fn proxy_request(
                 .insert(hyper::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
         }
         (0usize, ProxyBody::Full(Full::new(Bytes::new())))
-    } else if res_body
-        .size_hint()
-        .exact()
-        .is_some_and(|n| n <= INLINE_BODY_MAX_BYTES)
+    } else if !force_stream
+        && res_body
+            .size_hint()
+            .exact()
+            .is_some_and(|n| n <= INLINE_BODY_MAX_BYTES)
     {
         let res_bytes = match res_body.collect().await {
             Ok(b) => b.to_bytes(),
@@ -922,7 +1198,9 @@ async fn proxy_request(
                 return Err(std::io::Error::other(e));
             }
         };
-        client.put_http_sender(sender);
+        if !is_upgrade {
+            client.put_http_sender(sender);
+        }
         if body_forbidden {
             res_parts.headers.remove(hyper::header::CONTENT_LENGTH);
         } else {
@@ -942,7 +1220,7 @@ async fn proxy_request(
             len,
             ProxyBody::Streamed {
                 inner: res_body,
-                sender: Some(sender),
+                sender: if is_upgrade { None } else { Some(sender) },
                 client,
             },
         )
@@ -951,13 +1229,17 @@ async fn proxy_request(
     res_parts
         .headers
         .append(VIA, HeaderValue::from_static("1.1 sirang"));
+    if !res_parts.headers.contains_key(&X_REQUEST_ID) {
+        res_parts.headers.insert(X_REQUEST_ID.clone(), req_id.clone());
+    }
 
     let elapsed = start.elapsed();
     metrics.proxy_request(host_key, group, status.as_u16(), elapsed);
     if let Some((method, uri)) = log_meta {
+        let req_id_str = req_id.to_str().unwrap_or("-");
         log::info!(
             target: "sirang::proxy",
-            "{method} {uri} host={host_key} group={group} status={} bytes={} latency_ms={:.2}",
+            "{method} {uri} host={host_key} group={group} status={} bytes={} req_id={req_id_str} latency_ms={:.2}",
             status.as_u16(),
             body_len,
             elapsed.as_secs_f64() * 1000.0
@@ -967,31 +1249,32 @@ async fn proxy_request(
     Ok(Response::from_parts(res_parts, out_body))
 }
 
-fn framed_error(status: StatusCode, body: &'static [u8]) -> Response<ProxyBody> {
-    Response::builder()
+fn framed_error(status: StatusCode, body: &'static [u8], is_h2: bool) -> Response<ProxyBody> {
+    let mut b = Response::builder()
         .status(status)
         .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(hyper::header::CONTENT_LENGTH, body.len())
-        .header(CONNECTION, "close")
-        .header(VIA, "1.1 sirang")
-        .body(full_body(Bytes::from_static(body)))
-        .unwrap()
+        .header(VIA, "1.1 sirang");
+    // RFC 9113 forbids Connection header in HTTP/2 responses.
+    if !is_h2 {
+        b = b.header(CONNECTION, "close");
+    }
+    b.body(full_body(Bytes::from_static(body))).unwrap()
 }
 
 #[inline]
-fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
+fn strip_hop_by_hop(headers: &mut hyper::HeaderMap, preserve_upgrade: bool) {
     // Only parse Connection header tokens if a Connection header is actually present.
     if let Some(conn) = headers.remove(CONNECTION) {
         if let Ok(conn_str) = conn.to_str() {
             for name in conn_str.split(',') {
                 let name = name.trim();
-                if !name.is_empty() {
+                if !name.is_empty() && !(preserve_upgrade && name.eq_ignore_ascii_case("upgrade")) {
                     headers.remove(name);
                 }
             }
         }
     }
-    // Fast-path skip static hop-by-hop probes when map is tiny or check directly.
     const HOP: &[&str] = &[
         "keep-alive",
         "proxy-authenticate",
@@ -999,11 +1282,15 @@ fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
         "te",
         "trailers",
         "transfer-encoding",
-        "upgrade",
         "proxy-connection",
     ];
     for name in HOP {
         headers.remove(*name);
+    }
+    if preserve_upgrade {
+        headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    } else {
+        headers.remove(UPGRADE);
     }
 }
 

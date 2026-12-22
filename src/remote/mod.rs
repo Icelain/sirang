@@ -1,5 +1,6 @@
 pub mod config;
 pub mod groups;
+pub mod jwt;
 pub mod metrics;
 mod forward;
 mod reverse;
