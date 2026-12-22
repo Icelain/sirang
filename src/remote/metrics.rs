@@ -5,9 +5,19 @@
 //! a global mutex.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Label used for unrecognized hosts/groups to prevent metric cardinality DoS.
+pub const UNKNOWN_LABEL: &str = "_unknown";
+/// Fallback label when tracked metric cardinality reaches the safety cap.
+pub const OVERFLOW_LABEL: &str = "_other";
+
+/// Maximum distinct `(host, group)` series tracked in `MetricsInner::proxy`.
+const MAX_TRACKED_HOST_GROUPS: usize = 4096;
+/// Maximum distinct `(group, result)` registration series tracked.
+const MAX_TRACKED_REGISTRATIONS: usize = 1024;
 
 /// Per-(host, group) proxy counters updated via atomics under a read lock.
 struct HostGroupStats {
@@ -52,9 +62,11 @@ struct MetricsInner {
     reg: Mutex<RegistrationInner>,
     /// host -> group -> atomic stats (zero-alloc read-lock hot path)
     proxy: RwLock<HashMap<String, HashMap<String, Arc<HostGroupStats>>>>,
+    proxy_entries: AtomicUsize,
     quic_accepts: AtomicU64,
     proxy_errors: AtomicU64,
     requests_inflight: Arc<AtomicI64>,
+    ready: AtomicBool,
     started: Instant,
 }
 
@@ -87,12 +99,29 @@ impl Metrics {
             inner: Arc::new(MetricsInner {
                 reg: Mutex::new(RegistrationInner::default()),
                 proxy: RwLock::new(HashMap::new()),
+                proxy_entries: AtomicUsize::new(0),
                 quic_accepts: AtomicU64::new(0),
                 proxy_errors: AtomicU64::new(0),
                 requests_inflight: Arc::new(AtomicI64::new(0)),
+                ready: AtomicBool::new(true),
                 started: Instant::now(),
             }),
         }
+    }
+
+    #[inline]
+    pub fn set_ready(&self, ready: bool) {
+        self.inner.ready.store(ready, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        self.inner.ready.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn inflight(&self) -> i64 {
+        self.inner.requests_inflight.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -110,9 +139,14 @@ impl Metrics {
 
     pub fn registration(&self, group: &str, result: &str) {
         let mut g = self.inner.reg.lock().unwrap();
-        *g.registrations
-            .entry((group.to_string(), result.to_string()))
-            .or_insert(0) += 1;
+        let key = (group.to_string(), result.to_string());
+        if g.registrations.contains_key(&key) || g.registrations.len() < MAX_TRACKED_REGISTRATIONS {
+            *g.registrations.entry(key).or_insert(0) += 1;
+        } else {
+            *g.registrations
+                .entry((OVERFLOW_LABEL.to_string(), result.to_string()))
+                .or_insert(0) += 1;
+        }
     }
 
     pub fn client_registered(&self, group: &str) {
@@ -145,10 +179,23 @@ impl Metrics {
 
         // Cold path: first time seeing this (host, group) pair.
         let mut map = self.inner.proxy.write().unwrap();
+        if let Some(stats) = map.get(host).and_then(|g| g.get(group)) {
+            stats.record(status, elapsed);
+            return;
+        }
+
+        let (h_key, g_key) =
+            if self.inner.proxy_entries.load(Ordering::Relaxed) < MAX_TRACKED_HOST_GROUPS {
+                self.inner.proxy_entries.fetch_add(1, Ordering::Relaxed);
+                (host.to_string(), group.to_string())
+            } else {
+                (OVERFLOW_LABEL.to_string(), OVERFLOW_LABEL.to_string())
+            };
+
         let stats = map
-            .entry(host.to_string())
+            .entry(h_key)
             .or_default()
-            .entry(group.to_string())
+            .entry(g_key)
             .or_insert_with(|| Arc::new(HostGroupStats::new()));
         stats.record(status, elapsed);
     }
@@ -165,6 +212,14 @@ impl Metrics {
         out.push_str("# HELP sirang_up Sirang remote process is up\n");
         out.push_str("# TYPE sirang_up gauge\n");
         out.push_str("sirang_up 1\n");
+
+        out.push_str("# HELP sirang_ready Sirang remote process is ready for traffic\n");
+        out.push_str("# TYPE sirang_ready gauge\n");
+        out.push_str(if self.is_ready() {
+            "sirang_ready 1\n"
+        } else {
+            "sirang_ready 0\n"
+        });
 
         out.push_str("# HELP sirang_uptime_seconds Seconds since remote process start\n");
         out.push_str("# TYPE sirang_uptime_seconds gauge\n");
@@ -306,7 +361,7 @@ pub async fn serve_management(
     let listener = TcpListener::bind(addr).await?;
     let bound_addr = listener.local_addr()?;
     log::info!(
-        "Management / metrics listening on {bound_addr} (GET /metrics, GET /healthz, GET /health)"
+        "Management / metrics listening on {bound_addr} (GET /metrics, GET /healthz, GET /health, GET /readyz)"
     );
 
     tokio::spawn(async move {
@@ -339,6 +394,21 @@ pub async fn serve_management(
                                             .body(Full::new(Bytes::from_static(b"ok")))
                                             .unwrap()
                                     }
+                                    (&Method::GET, "/readyz") => {
+                                        let (status, body) = if metrics.is_ready() {
+                                            (StatusCode::OK, Bytes::from_static(b"ready"))
+                                        } else {
+                                            (
+                                                StatusCode::SERVICE_UNAVAILABLE,
+                                                Bytes::from_static(b"draining"),
+                                            )
+                                        };
+                                        Response::builder()
+                                            .status(status)
+                                            .header(hyper::header::CONTENT_TYPE, "text/plain")
+                                            .body(Full::new(body))
+                                            .unwrap()
+                                    }
                                     _ => Response::builder()
                                         .status(StatusCode::NOT_FOUND)
                                         .body(Full::new(Bytes::from_static(b"not found")))
@@ -347,7 +417,11 @@ pub async fn serve_management(
                                 Ok::<_, std::convert::Infallible>(res)
                             }
                         });
-                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                        let _ = http1::Builder::new()
+                            .timer(hyper_util::rt::TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(10))
+                            .serve_connection(io, svc)
+                            .await;
                     });
                 }
                 Err(e) => {
@@ -445,7 +519,36 @@ mod tests {
         assert_eq!(st, 200);
         assert!(body.contains("ok"));
 
+        let (st, body) = http_get(addr, "/readyz").await;
+        assert_eq!(st, 200);
+        assert!(body.contains("ready"));
+
+        m.set_ready(false);
+        let (st, body) = http_get(addr, "/readyz").await;
+        assert_eq!(st, 503);
+        assert!(body.contains("draining"));
+
         let (st, _) = http_get(addr, "/nope").await;
         assert_eq!(st, 404);
+    }
+
+    #[test]
+    fn test_proxy_metrics_cardinality_cap() {
+        let m = Metrics::new();
+        for i in 0..(MAX_TRACKED_HOST_GROUPS + 25) {
+            m.proxy_request(&format!("h{i}.example.com"), "g", 200, Duration::from_millis(1));
+        }
+        let map = m.inner.proxy.read().unwrap();
+        let total_series: usize = map.values().map(|g| g.len()).sum();
+        // At most MAX_TRACKED_HOST_GROUPS + 1 overflow bucket.
+        assert!(
+            total_series <= MAX_TRACKED_HOST_GROUPS + 1,
+            "total_series={total_series}"
+        );
+        let overflow = map
+            .get(OVERFLOW_LABEL)
+            .and_then(|g| g.get(OVERFLOW_LABEL))
+            .expect("expected overflow bucket");
+        assert_eq!(overflow.latency_count.load(Ordering::Relaxed), 25);
     }
 }

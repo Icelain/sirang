@@ -1,14 +1,23 @@
+use crate::remote::config::IpNet;
 use crate::remote::groups::{AuthConfig, BasicAuth, BearerAuth, TunnelGroups};
 use crate::{common::TunnelType, errors, local, quic, remote};
 use base64::Engine;
-use std::{net::SocketAddr, path::PathBuf, process::exit};
+use std::{net::SocketAddr, path::PathBuf, process::exit, time::Duration};
 
 use clap::{arg, command, value_parser, Arg, ArgAction, ArgMatches, Command};
 
 fn parse_positive_usize(s: &str) -> Result<usize, String> {
     let v: usize = s.parse().map_err(|_| format!("invalid integer: {s}"))?;
     if v == 0 {
-        return Err("buffer size must be greater than 0".to_string());
+        return Err("value must be greater than 0".to_string());
+    }
+    Ok(v)
+}
+
+fn parse_positive_u64(s: &str) -> Result<u64, String> {
+    let v: u64 = s.parse().map_err(|_| format!("invalid integer: {s}"))?;
+    if v == 0 {
+        return Err("value must be greater than 0".to_string());
     }
     Ok(v)
 }
@@ -55,6 +64,19 @@ pub fn build_cli() -> Command {
                                 .required(false)
                                 .default_value("0.0.0.0:4433")
                                 .value_parser(value_parser!(SocketAddr)),
+                        )
+                        .arg(
+                            Arg::new("insecure-cert-server")
+                                .long("insecure-cert-server")
+                                .help("Serve TLS cert over plain TCP on QUIC port + 1 (dev only)")
+                                .action(ArgAction::SetTrue),
+                        )
+                        .arg(
+                            Arg::new("max-streams")
+                                .long("max-streams")
+                                .value_name("N")
+                                .help("Maximum concurrent QUIC streams per client (default: 1024)")
+                                .value_parser(parse_positive_u64),
                         ),
                 )
                 .subcommand(
@@ -69,6 +91,34 @@ pub fn build_cli() -> Command {
                                 .required(false)
                                 .default_value("127.0.0.1:8080")
                                 .value_parser(value_parser!(SocketAddr)),
+                        )
+                        .arg(
+                            Arg::new("ca-cert")
+                                .long("ca-cert")
+                                .value_name("PATH")
+                                .help("Path to a PEM CA/server certificate to trust (defaults to host OS root CAs)")
+                                .conflicts_with("insecure-fetch-cert")
+                                .value_parser(value_parser!(PathBuf)),
+                        )
+                        .arg(
+                            Arg::new("insecure-fetch-cert")
+                                .long("insecure-fetch-cert")
+                                .help("Fetch TLS cert over plain TCP from QUIC port + 1 (dev only)")
+                                .conflicts_with("ca-cert")
+                                .action(ArgAction::SetTrue),
+                        )
+                        .arg(
+                            Arg::new("no-reconnect")
+                                .long("no-reconnect")
+                                .help("Exit instead of automatically reconnecting on transient disconnects")
+                                .action(ArgAction::SetTrue),
+                        )
+                        .arg(
+                            Arg::new("max-streams")
+                                .long("max-streams")
+                                .value_name("N")
+                                .help("Maximum concurrent QUIC streams (default: 1024)")
+                                .value_parser(parse_positive_u64),
                         ),
                 ),
         )
@@ -126,24 +176,81 @@ pub fn build_cli() -> Command {
                         .arg(
                             arg!(--password <PASS> "Basic auth password for the default group")
                                 .required(false)
+                                .env("SIRANG_PASSWORD")
                                 .requires_all(["user", "http"]),
                         )
                         .arg(
                             arg!(--token <TOKEN> "Bearer token for the default group")
                                 .required(false)
+                                .env("SIRANG_TOKEN")
                                 .requires("http"),
                         )
                         .arg(
                             Arg::new("connect-password")
                                 .long("connect-password")
                                 .value_name("PASS")
+                                .env("SIRANG_CONNECT_PASSWORD")
                                 .help("Require this password from locals on connect (AUTH challenge)")
                                 .required(false),
                         )
                         .arg(
-                            arg!(-m --management <ADDRESS> "Management HTTP address for /metrics, /healthz, and /health")
+                            arg!(-m --management <ADDRESS> "Management HTTP address for /metrics, /healthz, /health, and /readyz")
                                 .required(false)
                                 .value_parser(value_parser!(SocketAddr)),
+                        )
+                        .arg(
+                            Arg::new("trust-proxy")
+                                .long("trust-proxy")
+                                .value_name("IP_OR_CIDR")
+                                .help("Trusted proxy IP or CIDR allowed to set X-Forwarded-Host/For (repeatable)")
+                                .action(ArgAction::Append)
+                                .requires("http")
+                                .value_parser(value_parser!(IpNet)),
+                        )
+                        .arg(
+                            Arg::new("insecure-cert-server")
+                                .long("insecure-cert-server")
+                                .help("Serve TLS cert over plain TCP on QUIC port + 1 (dev only)")
+                                .action(ArgAction::SetTrue),
+                        )
+                        .arg(
+                            Arg::new("max-connections")
+                                .long("max-connections")
+                                .value_name("N")
+                                .help("Maximum concurrent public HTTP connections (default: 4096)")
+                                .requires("http")
+                                .value_parser(parse_positive_usize),
+                        )
+                        .arg(
+                            Arg::new("max-clients-per-group")
+                                .long("max-clients-per-group")
+                                .value_name("N")
+                                .help("Maximum active tunnel clients per group (default: 64)")
+                                .requires("http")
+                                .value_parser(parse_positive_usize),
+                        )
+                        .arg(
+                            Arg::new("max-streams")
+                                .long("max-streams")
+                                .value_name("N")
+                                .help("Maximum concurrent QUIC streams per client (default: 1024)")
+                                .value_parser(parse_positive_u64),
+                        )
+                        .arg(
+                            Arg::new("request-timeout")
+                                .long("request-timeout")
+                                .value_name("SECS")
+                                .help("Upstream HTTP request header timeout in seconds (default: 60)")
+                                .requires("http")
+                                .value_parser(parse_positive_u64),
+                        )
+                        .arg(
+                            Arg::new("shutdown-timeout")
+                                .long("shutdown-timeout")
+                                .value_name("SECS")
+                                .help("Graceful in-flight request drain timeout in seconds (default: 15)")
+                                .requires("http")
+                                .value_parser(parse_positive_u64),
                         ),
                 )
                 .subcommand(
@@ -177,12 +284,14 @@ pub fn build_cli() -> Command {
                         .arg(
                             arg!(--password <PASS> "Basic auth password for registration")
                                 .required(false)
+                                .env("SIRANG_PASSWORD")
                                 .requires_all(["user", "group"])
                                 .conflicts_with("token"),
                         )
                         .arg(
                             arg!(--token <TOKEN> "Bearer token for registration")
                                 .required(false)
+                                .env("SIRANG_TOKEN")
                                 .requires("group")
                                 .conflicts_with_all(["user", "password"]),
                         )
@@ -190,8 +299,37 @@ pub fn build_cli() -> Command {
                             Arg::new("connect-password")
                                 .long("connect-password")
                                 .value_name("PASS")
+                                .env("SIRANG_CONNECT_PASSWORD")
                                 .help("Password to send when remote challenges on connect")
                                 .required(false),
+                        )
+                        .arg(
+                            Arg::new("ca-cert")
+                                .long("ca-cert")
+                                .value_name("PATH")
+                                .help("Path to a PEM CA/server certificate to trust (defaults to host OS root CAs)")
+                                .conflicts_with("insecure-fetch-cert")
+                                .value_parser(value_parser!(PathBuf)),
+                        )
+                        .arg(
+                            Arg::new("insecure-fetch-cert")
+                                .long("insecure-fetch-cert")
+                                .help("Fetch TLS cert over plain TCP from QUIC port + 1 (dev only)")
+                                .conflicts_with("ca-cert")
+                                .action(ArgAction::SetTrue),
+                        )
+                        .arg(
+                            Arg::new("no-reconnect")
+                                .long("no-reconnect")
+                                .help("Exit instead of automatically reconnecting on transient disconnects")
+                                .action(ArgAction::SetTrue),
+                        )
+                        .arg(
+                            Arg::new("max-streams")
+                                .long("max-streams")
+                                .value_name("N")
+                                .help("Maximum concurrent QUIC streams (default: 1024)")
+                                .value_parser(parse_positive_u64),
                         ),
                 ),
         )
@@ -293,8 +431,28 @@ async fn handle_matches(
             if let Some(pw) = remote_matches.get_one::<String>("connect-password") {
                 remote_config.connect_password = Some(pw.clone());
             }
+            if let Some(proxies) = remote_matches.get_many::<IpNet>("trust-proxy") {
+                remote_config.trusted_proxies = proxies.copied().collect();
+            }
+            if let Some(max_conns) = remote_matches.get_one::<usize>("max-connections") {
+                remote_config.max_connections = *max_conns;
+            }
+            if let Some(max_clients) = remote_matches.get_one::<usize>("max-clients-per-group") {
+                remote_config.max_clients_per_group = *max_clients;
+            }
+            if let Some(req_to) = remote_matches.get_one::<u64>("request-timeout") {
+                remote_config.request_timeout = Duration::from_secs(*req_to);
+            }
+            if let Some(shut_to) = remote_matches.get_one::<u64>("shutdown-timeout") {
+                remote_config.shutdown_timeout = Duration::from_secs(*shut_to);
+            }
         } else if let Some(forward_addr) = remote_matches.get_one::<SocketAddr>("forward") {
             remote_config.tcp_forward_address = Some(*forward_addr);
+        }
+
+        remote_config.insecure_cert_server = remote_matches.get_flag("insecure-cert-server");
+        if let Some(max_streams) = remote_matches.get_one::<u64>("max-streams") {
+            remote_config.quic_limits.max_open_streams = *max_streams;
         }
 
         if let Some(addr) = remote_matches.get_one::<SocketAddr>("quic") {
@@ -347,8 +505,22 @@ async fn handle_matches(
         local_config.remote_host = host;
         local_config.remote_quic_server_addr = addr;
 
-        // Certificate is fetched automatically from the remote on first connect.
-        local_config.tls_cert = String::new();
+        local_config.insecure_fetch_cert = local_matches.get_flag("insecure-fetch-cert");
+        local_config.reconnect = !local_matches.get_flag("no-reconnect");
+        if let Some(max_streams) = local_matches.get_one::<u64>("max-streams") {
+            local_config.quic_limits.max_open_streams = *max_streams;
+        }
+        if let Some(ca_cert_path) = local_matches.get_one::<PathBuf>("ca-cert") {
+            if !ca_cert_path.exists() {
+                return Err(Box::new(errors::GenericError(format!(
+                    "CA certificate file doesn't exist: {}",
+                    ca_cert_path.display()
+                ))));
+            }
+            local_config.tls_cert = std::fs::read_to_string(ca_cert_path)?;
+        } else {
+            local_config.tls_cert = String::new();
+        }
 
         if tunnel_type == TunnelType::Reverse {
             local_config.http_mode = local_matches.get_flag("http");
@@ -571,5 +743,113 @@ mod tests {
                 "secret",
             ])
             .is_err());
+    }
+
+    #[test]
+    fn phase1_remote_and_local_flags_parse_and_validate() {
+        let m = build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "reverse",
+                "remote",
+                "-k",
+                "test_key.pem",
+                "-c",
+                "test_cert.pem",
+                "--http",
+                "127.0.0.1:8181",
+                "--trust-proxy",
+                "127.0.0.1",
+                "--trust-proxy",
+                "10.0.0.0/8",
+                "--max-connections",
+                "1024",
+                "--max-clients-per-group",
+                "16",
+                "--max-streams",
+                "512",
+                "--request-timeout",
+                "30",
+                "--shutdown-timeout",
+                "10",
+                "--insecure-cert-server",
+            ])
+            .unwrap();
+        let rem = m
+            .subcommand_matches("reverse")
+            .unwrap()
+            .subcommand_matches("remote")
+            .unwrap();
+        assert_eq!(rem.get_many::<crate::remote::config::IpNet>("trust-proxy").unwrap().count(), 2);
+        assert_eq!(rem.get_one::<usize>("max-connections").copied(), Some(1024));
+        assert_eq!(rem.get_one::<usize>("max-clients-per-group").copied(), Some(16));
+        assert_eq!(rem.get_one::<u64>("max-streams").copied(), Some(512));
+        assert_eq!(rem.get_one::<u64>("request-timeout").copied(), Some(30));
+        assert_eq!(rem.get_one::<u64>("shutdown-timeout").copied(), Some(10));
+        assert!(rem.get_flag("insecure-cert-server"));
+
+        // --ca-cert and --insecure-fetch-cert conflict
+        assert!(build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "reverse",
+                "local",
+                "-r",
+                "localhost:4433",
+                "--ca-cert",
+                "test_cert.pem",
+                "--insecure-fetch-cert",
+            ])
+            .is_err());
+
+        // --trust-proxy requires --http and valid CIDR
+        assert!(build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "reverse",
+                "remote",
+                "-k",
+                "test_key.pem",
+                "-c",
+                "test_cert.pem",
+                "--trust-proxy",
+                "127.0.0.1",
+            ])
+            .is_err());
+        assert!(build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "reverse",
+                "remote",
+                "-k",
+                "test_key.pem",
+                "-c",
+                "test_cert.pem",
+                "--http",
+                "127.0.0.1:8181",
+                "--trust-proxy",
+                "10.0.0.0/99",
+            ])
+            .is_err());
+
+        // --no-reconnect parses cleanly
+        let l = build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "forward",
+                "local",
+                "-r",
+                "localhost:4433",
+                "--ca-cert",
+                "test_cert.pem",
+                "--no-reconnect",
+            ])
+            .unwrap();
+        let loc = l
+            .subcommand_matches("forward")
+            .unwrap()
+            .subcommand_matches("local")
+            .unwrap();
+        assert!(loc.get_flag("no-reconnect"));
     }
 }
