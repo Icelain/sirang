@@ -8,11 +8,16 @@ use crate::errors::GenericError;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Default offset from the QUIC port for the cert download TCP server.
 pub const CERT_PORT_OFFSET: u16 = 1;
+/// Maximum PEM certificate payload accepted when fetching over TCP (1 MiB).
+const MAX_CERT_BYTES: u64 = 1024 * 1024;
+/// Timeout for serving or fetching a certificate over TCP.
+const CERT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Derive the certificate-serving address from the QUIC listen address.
 pub fn cert_addr_from_quic(quic_addr: SocketAddr) -> SocketAddr {
@@ -36,11 +41,15 @@ pub async fn serve_cert(
                     log::debug!("Serving certificate to {peer}");
                     let cert = cert_pem.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = stream.write_all(cert.as_bytes()).await {
-                            log::warn!("Failed to send certificate to {peer}: {e}");
-                            return;
+                        let send = async {
+                            stream.write_all(cert.as_bytes()).await?;
+                            stream.shutdown().await
+                        };
+                        match tokio::time::timeout(CERT_IO_TIMEOUT, send).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => log::warn!("Failed to send certificate to {peer}: {e}"),
+                            Err(_) => log::warn!("Timed out sending certificate to {peer}"),
                         }
-                        let _ = stream.shutdown().await;
                     });
                 }
                 Err(e) => {
@@ -53,19 +62,40 @@ pub async fn serve_cert(
     Ok(bound_addr)
 }
 
-/// Download the remote certificate over TCP.
+/// Download the remote certificate over TCP (bounded by size and timeout).
 pub async fn fetch_cert(
     cert_addr: SocketAddr,
 ) -> Result<String, Box<dyn Error + Send + Sync + 'static>> {
     log::debug!("Fetching certificate from {cert_addr}");
-    let mut stream = TcpStream::connect(cert_addr).await.map_err(|e| {
-        Box::new(GenericError(format!(
-            "Unable to connect to certificate server at {cert_addr}: {e}"
-        ))) as Box<dyn Error + Send + Sync + 'static>
-    })?;
+    let stream = tokio::time::timeout(CERT_IO_TIMEOUT, TcpStream::connect(cert_addr))
+        .await
+        .map_err(|_| {
+            Box::new(GenericError(format!(
+                "Timed out connecting to certificate server at {cert_addr}"
+            ))) as Box<dyn Error + Send + Sync + 'static>
+        })?
+        .map_err(|e| {
+            Box::new(GenericError(format!(
+                "Unable to connect to certificate server at {cert_addr}: {e}"
+            ))) as Box<dyn Error + Send + Sync + 'static>
+        })?;
 
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await?;
+    let mut limited = stream.take(MAX_CERT_BYTES + 1);
+    tokio::time::timeout(CERT_IO_TIMEOUT, limited.read_to_end(&mut buf))
+        .await
+        .map_err(|_| {
+            Box::new(GenericError(format!(
+                "Timed out reading certificate from {cert_addr}"
+            ))) as Box<dyn Error + Send + Sync + 'static>
+        })??;
+
+    if buf.len() as u64 > MAX_CERT_BYTES {
+        return Err(Box::new(GenericError(format!(
+            "Certificate payload from {cert_addr} exceeds {MAX_CERT_BYTES} bytes"
+        ))));
+    }
+
     let cert = String::from_utf8(buf).map_err(|e| {
         Box::new(GenericError(format!("Invalid certificate encoding: {e}")))
             as Box<dyn Error + Send + Sync + 'static>

@@ -54,3 +54,25 @@ fn integration_cert_addr_offset() {
     let a = SocketAddr::from_str("0.0.0.0:4433").unwrap();
     assert_eq!(cert_addr_from_quic(a).port(), 4434);
 }
+
+#[tokio::test]
+async fn integration_fetch_cert_rejects_oversized_payload() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            let chunk = vec![b'A'; 64 * 1024];
+            for _ in 0..20 {
+                if s.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let err = fetch_cert(addr).await;
+    assert!(err.is_err(), "oversized cert payload should be rejected");
+}
