@@ -1,6 +1,9 @@
 use crate::remote::config::IpNet;
 use crate::remote::groups::{AuthConfig, BasicAuth, BearerAuth, TunnelGroups};
-use crate::{common::TunnelType, errors, local, quic, remote};
+use crate::{
+    common::{init_logging, LogFormat, TunnelType},
+    errors, local, quic, remote,
+};
 use base64::Engine;
 use std::{net::SocketAddr, path::PathBuf, process::exit, time::Duration};
 
@@ -36,6 +39,16 @@ pub fn build_cli() -> Command {
                 .required(false)
                 .global(true)
                 .value_parser(parse_positive_usize),
+        )
+        .arg(
+            Arg::new("log-format")
+                .long("log-format")
+                .value_name("FORMAT")
+                .help("Log output format: text or json")
+                .global(true)
+                .env("SIRANG_LOG_FORMAT")
+                .default_value("text")
+                .value_parser(["text", "json"]),
         )
         .subcommand(
             Command::new("forward")
@@ -197,6 +210,24 @@ pub fn build_cli() -> Command {
                             arg!(-m --management <ADDRESS> "Management HTTP address for /metrics, /healthz, /health, and /readyz")
                                 .required(false)
                                 .value_parser(value_parser!(SocketAddr)),
+                        )
+                        .arg(
+                            Arg::new("admin-token")
+                                .long("admin-token")
+                                .value_name("TOKEN")
+                                .env("SIRANG_ADMIN_TOKEN")
+                                .help("Bearer token enabling authenticated /admin/* API on --management")
+                                .requires_all(["management", "http"])
+                                .required(false),
+                        )
+                        .arg(
+                            Arg::new("jwt-secret")
+                                .long("jwt-secret")
+                                .value_name("SECRET")
+                                .env("SIRANG_JWT_SECRET")
+                                .help("HS256 secret enabling stateless JWT registration and dynamic host routing")
+                                .requires("http")
+                                .required(false),
                         )
                         .arg(
                             Arg::new("trust-proxy")
@@ -366,15 +397,14 @@ async fn handle_matches(
         }
     };
 
-    let mut log_builder = colog::default_builder();
-
-    if !debug {
-        log_builder.filter_level(log::LevelFilter::Info);
-    } else {
-        log_builder.filter_level(log::LevelFilter::Trace);
-    }
-
-    log_builder.init();
+    let log_format = match arg_matches
+        .get_one::<String>("log-format")
+        .map(String::as_str)
+    {
+        Some("json") => LogFormat::Json,
+        _ => LogFormat::Text,
+    };
+    init_logging(log_format, debug);
 
     if let Some(remote_matches) = cmd_matches.subcommand_matches("remote") {
         let mut remote_config = remote::config::RemoteConfig::new(&tunnel_type);
@@ -427,6 +457,12 @@ async fn handle_matches(
 
             if let Some(mgmt) = remote_matches.get_one::<SocketAddr>("management") {
                 remote_config.management_address = Some(*mgmt);
+            }
+            if let Some(tok) = remote_matches.get_one::<String>("admin-token") {
+                remote_config.admin_token = Some(tok.clone());
+            }
+            if let Some(secret) = remote_matches.get_one::<String>("jwt-secret") {
+                remote_config.jwt_secret = Some(secret.clone());
             }
             if let Some(pw) = remote_matches.get_one::<String>("connect-password") {
                 remote_config.connect_password = Some(pw.clone());
@@ -851,5 +887,74 @@ mod tests {
             .subcommand_matches("local")
             .unwrap();
         assert!(loc.get_flag("no-reconnect"));
+    }
+
+    #[test]
+    fn phase2_flags_parse_and_validate() {
+        let m = build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "--log-format",
+                "json",
+                "reverse",
+                "remote",
+                "-k",
+                "test_key.pem",
+                "-c",
+                "test_cert.pem",
+                "--http",
+                "127.0.0.1:8181",
+                "--management",
+                "127.0.0.1:9090",
+                "--admin-token",
+                "adm-secret",
+                "--jwt-secret",
+                "jwt-signing-key",
+            ])
+            .unwrap();
+        assert_eq!(m.get_one::<String>("log-format").map(String::as_str), Some("json"));
+        let rem = m
+            .subcommand_matches("reverse")
+            .unwrap()
+            .subcommand_matches("remote")
+            .unwrap();
+        assert_eq!(
+            rem.get_one::<String>("admin-token").map(String::as_str),
+            Some("adm-secret")
+        );
+        assert_eq!(
+            rem.get_one::<String>("jwt-secret").map(String::as_str),
+            Some("jwt-signing-key")
+        );
+
+        // --admin-token requires --management and --http
+        assert!(build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "reverse",
+                "remote",
+                "-k",
+                "test_key.pem",
+                "-c",
+                "test_cert.pem",
+                "--http",
+                "127.0.0.1:8181",
+                "--admin-token",
+                "adm-secret",
+            ])
+            .is_err());
+
+        // invalid --log-format rejected
+        assert!(build_cli()
+            .try_get_matches_from([
+                "sirang",
+                "--log-format",
+                "xml",
+                "forward",
+                "local",
+                "-r",
+                "localhost:4433",
+            ])
+            .is_err());
     }
 }

@@ -4,7 +4,10 @@
 //! allocations and `AtomicU64` counters so concurrent requests never contend on
 //! a global mutex.
 
+use crate::common::proto;
+use crate::remote::groups::{GroupConfig, TunnelGroups};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -18,11 +21,46 @@ pub const OVERFLOW_LABEL: &str = "_other";
 const MAX_TRACKED_HOST_GROUPS: usize = 4096;
 /// Maximum distinct `(group, result)` registration series tracked.
 const MAX_TRACKED_REGISTRATIONS: usize = 1024;
+/// Maximum JSON request body accepted by `/admin/*` endpoints (64 KiB).
+const MAX_ADMIN_BODY_BYTES: usize = 64 * 1024;
 
-/// Per-(host, group) proxy counters updated via atomics under a read lock.
+/// Prometheus latency histogram upper bounds in nanoseconds.
+const LATENCY_BUCKETS_NS: [u64; 14] = [
+    500_000,        // 0.0005s (500 us)
+    1_000_000,      // 0.001s  (1 ms)
+    2_500_000,      // 0.0025s
+    5_000_000,      // 0.005s
+    10_000_000,     // 0.01s
+    25_000_000,     // 0.025s
+    50_000_000,     // 0.05s
+    100_000_000,    // 0.1s
+    250_000_000,    // 0.25s
+    500_000_000,    // 0.5s
+    1_000_000_000,  // 1s
+    2_500_000_000,  // 2.5s
+    5_000_000_000,  // 5s
+    10_000_000_000, // 10s
+];
+
+const LATENCY_BUCKET_LABELS: [&str; 14] = [
+    "0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1",
+    "2.5", "5", "10",
+];
+
+/// Optional authenticated Admin API context attached to the management server.
+#[derive(Clone)]
+pub struct AdminContext {
+    pub groups: TunnelGroups,
+    pub groups_path: Option<PathBuf>,
+    pub admin_token: String,
+}
+
+/// Per-(host, group) proxy counters and latency histogram updated via atomics under a read lock.
 struct HostGroupStats {
     latency_count: AtomicU64,
     latency_nanos: AtomicU64,
+    /// Non-cumulative per-bucket counts (cumulative sum computed lazily on scrape).
+    buckets: [AtomicU64; 15],
     /// Direct O(1) lock-free slots for standard HTTP status codes 0..600.
     status_counts: Box<[AtomicU64; 600]>,
 }
@@ -34,6 +72,7 @@ impl HostGroupStats {
         Self {
             latency_count: AtomicU64::new(0),
             latency_nanos: AtomicU64::new(0),
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             status_counts: boxed,
         }
     }
@@ -43,9 +82,31 @@ impl HostGroupStats {
         if (status as usize) < self.status_counts.len() {
             self.status_counts[status as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let nanos = elapsed.as_nanos() as u64;
         self.latency_count.fetch_add(1, Ordering::Relaxed);
-        self.latency_nanos
-            .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+        self.latency_nanos.fetch_add(nanos, Ordering::Relaxed);
+
+        let idx = if nanos <= 500_000 {
+            0
+        } else if nanos <= 1_000_000 {
+            1
+        } else if nanos <= 2_500_000 {
+            2
+        } else if nanos <= 5_000_000 {
+            3
+        } else if nanos <= 10_000_000 {
+            4
+        } else {
+            let mut slot = LATENCY_BUCKETS_NS.len();
+            for (i, &bound) in LATENCY_BUCKETS_NS.iter().enumerate().skip(5) {
+                if nanos <= bound {
+                    slot = i;
+                    break;
+                }
+            }
+            slot
+        };
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -299,21 +360,28 @@ impl Metrics {
             out.push_str(
                 "# HELP sirang_proxy_request_duration_seconds Proxy request latency in seconds\n",
             );
-            out.push_str("# TYPE sirang_proxy_request_duration_seconds summary\n");
+            out.push_str("# TYPE sirang_proxy_request_duration_seconds histogram\n");
             for (host, group, stats) in &pairs {
-                let count = stats.latency_count.load(Ordering::Relaxed);
+                let h_esc = escape(host);
+                let g_esc = escape(group);
+                let mut cumulative = 0u64;
+                for (i, label) in LATENCY_BUCKET_LABELS.iter().enumerate() {
+                    cumulative += stats.buckets[i].load(Ordering::Relaxed);
+                    out.push_str(&format!(
+                        "sirang_proxy_request_duration_seconds_bucket{{host=\"{h_esc}\",group=\"{g_esc}\",le=\"{label}\"}} {cumulative}\n"
+                    ));
+                }
+                cumulative += stats.buckets[LATENCY_BUCKETS_NS.len()].load(Ordering::Relaxed);
+                let count = stats.latency_count.load(Ordering::Relaxed).max(cumulative);
                 let secs = stats.latency_nanos.load(Ordering::Relaxed) as f64 / 1e9;
                 out.push_str(&format!(
-                    "sirang_proxy_request_duration_seconds_sum{{host=\"{}\",group=\"{}\"}} {}\n",
-                    escape(host),
-                    escape(group),
-                    secs
+                    "sirang_proxy_request_duration_seconds_bucket{{host=\"{h_esc}\",group=\"{g_esc}\",le=\"+Inf\"}} {count}\n"
                 ));
                 out.push_str(&format!(
-                    "sirang_proxy_request_duration_seconds_count{{host=\"{}\",group=\"{}\"}} {}\n",
-                    escape(host),
-                    escape(group),
-                    count
+                    "sirang_proxy_request_duration_seconds_sum{{host=\"{h_esc}\",group=\"{g_esc}\"}} {secs}\n"
+                ));
+                out.push_str(&format!(
+                    "sirang_proxy_request_duration_seconds_count{{host=\"{h_esc}\",group=\"{g_esc}\"}} {count}\n"
                 ));
             }
         }
@@ -350,7 +418,16 @@ pub async fn serve_management(
     addr: std::net::SocketAddr,
     metrics: Metrics,
 ) -> Result<std::net::SocketAddr, Box<dyn std::error::Error + Send + Sync + 'static>> {
-    use http_body_util::Full;
+    serve_management_with_admin(addr, metrics, None).await
+}
+
+/// Start the management HTTP server with optional Bearer-authenticated `/admin/*` endpoints.
+pub async fn serve_management_with_admin(
+    addr: std::net::SocketAddr,
+    metrics: Metrics,
+    admin: Option<AdminContext>,
+) -> Result<std::net::SocketAddr, Box<dyn std::error::Error + Send + Sync + 'static>> {
+    use http_body_util::{BodyExt, Full, Limited};
     use hyper::body::Bytes;
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
@@ -360,23 +437,236 @@ pub async fn serve_management(
 
     let listener = TcpListener::bind(addr).await?;
     let bound_addr = listener.local_addr()?;
-    log::info!(
-        "Management / metrics listening on {bound_addr} (GET /metrics, GET /healthz, GET /health, GET /readyz)"
-    );
+    if admin.is_some() {
+        log::info!(
+            "Management / metrics listening on {bound_addr} (GET /metrics, /healthz, /health, /readyz; Bearer-auth /admin/* enabled)"
+        );
+    } else {
+        log::info!(
+            "Management / metrics listening on {bound_addr} (GET /metrics, GET /healthz, GET /health, GET /readyz)"
+        );
+    }
+
+    fn json_response(status: StatusCode, body: String) -> Response<Full<Bytes>> {
+        Response::builder()
+            .status(status)
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    }
+
+    fn json_error(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+        let body = serde_json::json!({ "error": msg }).to_string();
+        json_response(status, body)
+    }
 
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let metrics = metrics.clone();
+                    let admin = admin.clone();
                     tokio::spawn(async move {
                         let io = TokioIo::new(stream);
                         let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                             let metrics = metrics.clone();
+                            let admin = admin.clone();
                             async move {
-                                let path = req.uri().path();
-                                let res = match (req.method(), path) {
-                                    (&Method::GET, "/metrics") => {
+                                let method = req.method().clone();
+                                let path = req.uri().path().to_string();
+
+                                if path.starts_with("/admin/") || path == "/admin" {
+                                    let Some(ctx) = admin else {
+                                        return Ok::<_, std::convert::Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::NOT_FOUND)
+                                                .body(Full::new(Bytes::from_static(b"not found")))
+                                                .unwrap(),
+                                        );
+                                    };
+
+                                    // Verify Bearer admin token in constant time.
+                                    let authorized = req
+                                        .headers()
+                                        .get(hyper::header::AUTHORIZATION)
+                                        .and_then(|v| v.to_str().ok())
+                                        .and_then(|h| h.split_once(' '))
+                                        .is_some_and(|(scheme, tok)| {
+                                            scheme.eq_ignore_ascii_case("Bearer")
+                                                && proto::passwords_equal(
+                                                    &ctx.admin_token,
+                                                    tok.trim(),
+                                                )
+                                        });
+                                    if !authorized {
+                                        return Ok(json_error(
+                                            StatusCode::UNAUTHORIZED,
+                                            "unauthorized",
+                                        ));
+                                    }
+
+                                    let res = match (method, path.as_str()) {
+                                        (Method::GET, "/admin/groups") => {
+                                            let list = ctx.groups.list_groups_snapshot();
+                                            let body = serde_json::to_string(&list)
+                                                .unwrap_or_else(|_| "[]".into());
+                                            json_response(StatusCode::OK, body)
+                                        }
+                                        (Method::POST, "/admin/reload") => {
+                                            if let Some(ref p) = ctx.groups_path {
+                                                match ctx.groups.reload_from_file_with_counts(p) {
+                                                    Ok((summary, removed_counts)) => {
+                                                        for (grp, n) in removed_counts {
+                                                            for _ in 0..n {
+                                                                metrics.client_unregistered(&grp);
+                                                            }
+                                                        }
+                                                        json_response(
+                                                            StatusCode::OK,
+                                                            serde_json::to_string(&summary)
+                                                                .unwrap(),
+                                                        )
+                                                    }
+                                                    Err(e) => json_error(
+                                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                                        &e,
+                                                    ),
+                                                }
+                                            } else {
+                                                json_error(
+                                                    StatusCode::BAD_REQUEST,
+                                                    "no --groups file configured",
+                                                )
+                                            }
+                                        }
+                                        (Method::PUT, p) if p.starts_with("/admin/groups/") => {
+                                            let name = p.trim_start_matches("/admin/groups/");
+                                            if name.is_empty() || name.contains('/') {
+                                                json_error(
+                                                    StatusCode::BAD_REQUEST,
+                                                    "invalid group name",
+                                                )
+                                            } else {
+                                                // Enforce hard 64 KiB limit BEFORE buffering into memory.
+                                                let limited = Limited::new(
+                                                    req.into_body(),
+                                                    MAX_ADMIN_BODY_BYTES,
+                                                );
+                                                match limited.collect().await {
+                                                    Ok(b) => {
+                                                        let bytes = b.to_bytes();
+                                                        match serde_json::from_slice::<GroupConfig>(
+                                                            &bytes,
+                                                        ) {
+                                                            Ok(cfg) => match ctx
+                                                                .groups
+                                                                .upsert_group(
+                                                                    name.to_string(),
+                                                                    cfg,
+                                                                ) {
+                                                                Ok(existed) => {
+                                                                    let st = if existed {
+                                                                        StatusCode::OK
+                                                                    } else {
+                                                                        StatusCode::CREATED
+                                                                    };
+                                                                    json_response(
+                                                                        st,
+                                                                        serde_json::json!({
+                                                                            "status": "ok",
+                                                                            "group": name,
+                                                                            "created": !existed,
+                                                                        })
+                                                                        .to_string(),
+                                                                    )
+                                                                }
+                                                                Err(e) => json_error(
+                                                                    StatusCode::CONFLICT,
+                                                                    &e,
+                                                                ),
+                                                            },
+                                                            Err(e) => json_error(
+                                                                StatusCode::BAD_REQUEST,
+                                                                &format!("invalid json: {e}"),
+                                                            ),
+                                                        }
+                                                    }
+                                                    Err(_) => json_error(
+                                                        StatusCode::PAYLOAD_TOO_LARGE,
+                                                        "body too large or unreadable",
+                                                    ),
+                                                }
+                                            }
+                                        }
+                                        (Method::DELETE, p)
+                                            if p.starts_with("/admin/groups/")
+                                                && p.ends_with("/clients") =>
+                                        {
+                                            let inner = p
+                                                .trim_start_matches("/admin/groups/")
+                                                .trim_end_matches("/clients");
+                                            if inner.is_empty() || inner.contains('/') {
+                                                json_error(
+                                                    StatusCode::BAD_REQUEST,
+                                                    "invalid group name",
+                                                )
+                                            } else {
+                                                match ctx.groups.kick_group_clients(inner) {
+                                                    Ok(kicked) => {
+                                                        for _ in 0..kicked {
+                                                            metrics.client_unregistered(inner);
+                                                        }
+                                                        json_response(
+                                                            StatusCode::OK,
+                                                            serde_json::json!({
+                                                                "group": inner,
+                                                                "kicked": kicked,
+                                                            })
+                                                            .to_string(),
+                                                        )
+                                                    }
+                                                    Err(e) => {
+                                                        json_error(StatusCode::NOT_FOUND, &e)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        (Method::DELETE, p) if p.starts_with("/admin/groups/") => {
+                                            let name = p.trim_start_matches("/admin/groups/");
+                                            if name.is_empty() || name.contains('/') {
+                                                json_error(
+                                                    StatusCode::BAD_REQUEST,
+                                                    "invalid group name",
+                                                )
+                                            } else if let Some(kicked) =
+                                                ctx.groups.remove_group_and_count(name)
+                                            {
+                                                for _ in 0..kicked {
+                                                    metrics.client_unregistered(name);
+                                                }
+                                                json_response(
+                                                    StatusCode::OK,
+                                                    serde_json::json!({
+                                                        "status": "deleted",
+                                                        "group": name,
+                                                        "kicked": kicked,
+                                                    })
+                                                    .to_string(),
+                                                )
+                                            } else {
+                                                json_error(
+                                                    StatusCode::NOT_FOUND,
+                                                    "group not found",
+                                                )
+                                            }
+                                        }
+                                        _ => json_error(StatusCode::NOT_FOUND, "not found"),
+                                    };
+                                    return Ok(res);
+                                }
+
+                                let res = match (method, path.as_str()) {
+                                    (Method::GET, "/metrics") => {
                                         let body = metrics.render_prometheus();
                                         Response::builder()
                                             .status(StatusCode::OK)
@@ -387,14 +677,14 @@ pub async fn serve_management(
                                             .body(Full::new(Bytes::from(body)))
                                             .unwrap()
                                     }
-                                    (&Method::GET, "/healthz") | (&Method::GET, "/health") => {
+                                    (Method::GET, "/healthz") | (Method::GET, "/health") => {
                                         Response::builder()
                                             .status(StatusCode::OK)
                                             .header(hyper::header::CONTENT_TYPE, "text/plain")
                                             .body(Full::new(Bytes::from_static(b"ok")))
                                             .unwrap()
                                     }
-                                    (&Method::GET, "/readyz") => {
+                                    (Method::GET, "/readyz") => {
                                         let (status, body) = if metrics.is_ready() {
                                             (StatusCode::OK, Bytes::from_static(b"ready"))
                                         } else {
@@ -465,7 +755,9 @@ mod tests {
         assert!(text.contains("sirang_tunnel_group_active_clients{group=\"localhost\"} 1"));
         assert!(text.contains("status=\"200\""));
         assert!(text.contains("sirang_proxy_errors_total 1"));
-        assert!(text.contains("# TYPE sirang_proxy_request_duration_seconds summary"));
+        assert!(text.contains("# TYPE sirang_proxy_request_duration_seconds histogram"));
+        assert!(text.contains("sirang_proxy_request_duration_seconds_bucket{host=\"localhost\",group=\"localhost\",le=\"0.005\"} 2"));
+        assert!(text.contains("sirang_proxy_request_duration_seconds_bucket{host=\"localhost\",group=\"localhost\",le=\"+Inf\"} 2"));
         assert!(text.contains("sirang_proxy_request_duration_seconds_sum"));
         assert!(text.contains("sirang_proxy_request_duration_seconds_count"));
         assert!(text.contains("sirang_proxy_requests_inflight 0"));
