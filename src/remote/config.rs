@@ -112,6 +112,10 @@ pub struct RemoteConfig {
     pub groups_path: Option<PathBuf>,
     /// Optional management HTTP address for /metrics, /healthz, /health, and /readyz.
     pub management_address: Option<SocketAddr>,
+    /// Optional Bearer token enabling authenticated `/admin/*` endpoints on `--management`.
+    pub admin_token: Option<String>,
+    /// Optional HS256 secret enabling stateless JWT registration (and dynamic host provisioning).
+    pub jwt_secret: Option<String>,
     /// When set, reverse remotes challenge locals with AUTH_REQUIRED on connect.
     pub connect_password: Option<String>,
 
@@ -158,6 +162,8 @@ impl RemoteConfig {
             tunnel_groups: None,
             groups_path: None,
             management_address: None,
+            admin_token: None,
+            jwt_secret: None,
             connect_password: None,
             trusted_proxies: Vec::new(),
             max_connections: 4096,

@@ -100,7 +100,9 @@ Each group's own name is also automatically routable as a `Host` even if not rep
 | `--group` | Default group name when not using `--groups` (requires `--http`; default `localhost`) |
 | `--user` / `--password` | Basic auth for the default group (requires both flags and `--http`; `--password` also reads `SIRANG_PASSWORD`) |
 | `--token` | Bearer auth for the default group (requires `--http`; also reads `SIRANG_TOKEN`) |
-| `--management` / `-m` | Management HTTP address (`GET /metrics`, `GET /healthz`, `GET /health`, `GET /readyz`) |
+| `--management` / `-m` | Management HTTP address (`GET /metrics`, `GET /healthz`, `GET /health`, `GET /readyz`, plus `/admin/*` when `--admin-token` is set) |
+| `--admin-token` | Bearer token enabling live dynamic group management API (`/admin/groups`, `/admin/reload`, client kick; also reads `SIRANG_ADMIN_TOKEN`) |
+| `--jwt-secret` | HS256 secret enabling stateless JWT registration and dynamic per-tenant host provisioning (also reads `SIRANG_JWT_SECRET`) |
 | `--connect-password` | Optional password; remote challenges locals with `AUTH_REQUIRED` on connect (also reads `SIRANG_CONNECT_PASSWORD`) |
 | `--trust-proxy` | Repeatable IP or CIDR (e.g. `127.0.0.1`, `10.0.0.0/8`) trusted to supply `X-Forwarded-Host` / `X-Forwarded-For` |
 | `--max-connections` | Max concurrent public HTTP connections (default `4096`) |
@@ -132,15 +134,17 @@ Flow (length-prefixed control frames):
 
 This is separate from group **basic/bearer** registration auth (`--user` / `--password` / `--token`).
 
-#### HTTP framing & observability (remote)
+#### HTTP framing, protocols & observability (remote)
 
-In group HTTP mode the remote uses **hyper HTTP/1 framing** on both edges:
+In group HTTP mode the remote uses **hyper** on both edges:
 
-- Public & tunnel edges preserve header case, inline small bodies (`<= 256 KiB`) with definitive `Content-Length`, and zero-copy stream larger or chunked bodies
-- Tunnel side: pooled keep-alive HTTP/1 connections over QUIC streams with automatic failover across healthy clients in a group
-- Hop-by-hop headers stripped; `Via: 1.1 sirang`, `X-Forwarded-For`, and `X-Forwarded-Proto` managed safely (`X-Forwarded-Host` is only trusted from `--trust-proxy` peers)
+- **HTTP/1.1 + HTTP/2 (`h2c`) auto-detect** on the public edge (handling HTTP/2 `:authority` routing and translating cleanly onto HTTP/1.1 QUIC tunnel streams)
+- **WebSockets & HTTP Upgrades (`101 Switching Protocols`)** spliced end-to-end over dedicated QUIC streams
+- **SSE (`text/event-stream`) & large/chunked bodies** streamed zero-copy without buffering; small bodies (`<= 256 KiB`) use a fast inline `Content-Length` path
+- **Dynamic routing & stateless JWT auth:** hot-reload `--groups` YAML on `SIGHUP` or `POST /admin/reload`, manage groups live via Bearer-authenticated `/admin/groups` (`GET`/`PUT`/`DELETE`) and `/admin/groups/{name}/clients` (`DELETE`), or issue HS256 JWTs (`--jwt-secret`) carrying `{group, hosts, exp}` for zero-restart multi-tenant provisioning
+- Hop-by-hop headers stripped; `Via: 1.1 sirang`, `X-Request-Id`, `X-Forwarded-For`, and `X-Forwarded-Proto` managed safely (`X-Forwarded-Host` is only trusted from `--trust-proxy` peers)
 - Slowloris header-read timeout, upstream request timeout (`504`), per-IP auth failure rate limiting, and `SIGINT`/`SIGTERM` graceful draining
-- Structured proxy logs: method, URI, host, group, status, bytes, latency
+- Structured logs (`--log-format text|json`, env `SIRANG_LOG_FORMAT`): method, URI, host, group, status, bytes, `req_id`, latency
 
 With `--management 127.0.0.1:9090` the remote exposes Prometheus text metrics, liveness, and readiness checks:
 
@@ -151,7 +155,7 @@ curl http://127.0.0.1:9090/health
 curl http://127.0.0.1:9090/readyz
 ```
 
-Metrics include registrations, active clients, proxy request counts by host/group/status (with cardinality caps & unknown-host bucketing), in-flight requests (`sirang_proxy_requests_inflight`), readiness (`sirang_ready`), latency summaries in seconds (`sirang_proxy_request_duration_seconds`), QUIC accepts, and framing/proxy errors.
+Metrics include registrations, active clients, proxy request counts by host/group/status (with cardinality caps & unknown-host bucketing), in-flight requests (`sirang_proxy_requests_inflight`), readiness (`sirang_ready`), Prometheus latency histograms (`sirang_proxy_request_duration_seconds_bucket` / `_sum` / `_count`), QUIC accepts, and framing/proxy errors.
 
 | Local flags | Description |
 |-------------|-------------|
@@ -176,6 +180,7 @@ Both `forward` and `reverse` accept these **global** flags anywhere on the comma
 | Flag | Description |
 |------|-------------|
 | `--debug` / `-d` | Enable debug/trace logging |
+| `--log-format` | Output format: `text` (default) or `json` (also reads `SIRANG_LOG_FORMAT`) |
 | `--buffersize` / `-b` | Copy buffer size in bytes for raw TCP tunnels (must be > 0; default 128 KiB; ignored in HTTP mode) |
 
 ```bash

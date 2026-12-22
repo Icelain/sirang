@@ -699,3 +699,452 @@ async fn reverse_group_request_timeout_returns_504() {
     let (status, _) = http_get(http_addr, "localhost", "/slow").await;
     assert_eq!(status, 504);
 }
+
+#[tokio::test]
+async fn reverse_group_websocket_upgrade_end_to_end() {
+    // Minimal HTTP/1.1 upgrade echo backend (replies 101 Switching Protocols and echoes raw frames).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_backend = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut hdr = Vec::new();
+            let mut b = [0u8; 1];
+            while !hdr.ends_with(b"\r\n\r\n") {
+                if s.read(&mut b).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                hdr.push(b[0]);
+            }
+            let resp = "HTTP/1.1 101 Switching Protocols\r\n\
+                        Upgrade: websocket\r\n\
+                        Connection: Upgrade\r\n\
+                        Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+            s.write_all(resp.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 1024];
+            loop {
+                match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut out = b"ws:".to_vec();
+                        out.extend_from_slice(&buf[..n]);
+                        if s.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let http_addr = alloc_port().await;
+    let quic_addr = alloc_port().await;
+
+    let mut remote_cfg = RemoteConfig::new(&TunnelType::Reverse);
+    remote_cfg.tls_cert = include_str!("../test_cert.pem").into();
+    remote_cfg.tls_key = include_str!("../test_key.pem").into();
+    remote_cfg.quic_address = quic_addr;
+    remote_cfg.http_address = Some(http_addr);
+    remote_cfg.set_default_group("localhost", vec!["localhost".into()], AuthConfig::default());
+
+    tokio::spawn(async move {
+        let _ = remote::start_remote(remote_cfg).await;
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let mut local_cfg = LocalConfig::new(&TunnelType::Reverse);
+    local_cfg.remote_host = "localhost".into();
+    local_cfg.remote_quic_server_addr = quic_addr;
+    local_cfg.tls_cert = include_str!("../test_cert.pem").into();
+    local_cfg.local_tcp_server_addr = ws_backend;
+    local_cfg.tunnel_group = Some("localhost".into());
+    tokio::spawn(async move {
+        let _ = local::start_local(local_cfg).await;
+    });
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let mut client = TcpStream::connect(http_addr).await.unwrap();
+    let req = "GET /ws HTTP/1.1\r\n\
+               Host: localhost\r\n\
+               Upgrade: websocket\r\n\
+               Connection: Upgrade\r\n\
+               Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+               Sec-WebSocket-Version: 13\r\n\r\n";
+    client.write_all(req.as_bytes()).await.unwrap();
+
+    // Read until end of 101 response headers.
+    let mut hdr = Vec::new();
+    let mut b = [0u8; 1];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !hdr.ends_with(b"\r\n\r\n") {
+            let n = client.read(&mut b).await.unwrap();
+            assert!(n > 0, "unexpected EOF waiting for 101");
+            hdr.push(b[0]);
+        }
+    })
+    .await
+    .expect("timed out waiting for 101 Switching Protocols");
+
+    let hdr_text = String::from_utf8_lossy(&hdr);
+    assert!(hdr_text.starts_with("HTTP/1.1 101"), "hdr={hdr_text}");
+    assert!(
+        hdr_text.to_ascii_lowercase().contains("upgrade: websocket"),
+        "hdr={hdr_text}"
+    );
+
+    // Exchange bidirectional frames over the upgraded stream!
+    client.write_all(b"hello-ws").await.unwrap();
+    let mut reply = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut reply))
+        .await
+        .expect("timed out waiting for first WS echo")
+        .unwrap();
+    assert_eq!(&reply[..n], b"ws:hello-ws");
+
+    client.write_all(b"second-frame").await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut reply))
+        .await
+        .expect("timed out waiting for second WS echo")
+        .unwrap();
+    assert_eq!(&reply[..n], b"ws:second-frame");
+}
+
+#[tokio::test]
+async fn reverse_group_sse_streams_incrementally() {
+    let gate = Arc::new(Notify::new());
+    let gate_srv = gate.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sse_backend = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let hdr = "HTTP/1.1 200 OK\r\n\
+                       Content-Type: text/event-stream\r\n\
+                       Cache-Control: no-cache\r\n\
+                       Transfer-Encoding: chunked\r\n\r\n";
+            s.write_all(hdr.as_bytes()).await.unwrap();
+            let ev1 = b"data: event-1\n\n";
+            s.write_all(format!("{:x}\r\n", ev1.len()).as_bytes())
+                .await
+                .unwrap();
+            s.write_all(ev1).await.unwrap();
+            s.write_all(b"\r\n").await.unwrap();
+            s.flush().await.unwrap();
+
+            // Hold stream open until test confirms event-1 arrived immediately!
+            gate_srv.notified().await;
+
+            let ev2 = b"data: event-2\n\n";
+            s.write_all(format!("{:x}\r\n", ev2.len()).as_bytes())
+                .await
+                .unwrap();
+            s.write_all(ev2).await.unwrap();
+            s.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            s.flush().await.unwrap();
+        }
+    });
+
+    let http_addr = alloc_port().await;
+    let quic_addr = alloc_port().await;
+
+    let mut remote_cfg = RemoteConfig::new(&TunnelType::Reverse);
+    remote_cfg.tls_cert = include_str!("../test_cert.pem").into();
+    remote_cfg.tls_key = include_str!("../test_key.pem").into();
+    remote_cfg.quic_address = quic_addr;
+    remote_cfg.http_address = Some(http_addr);
+    remote_cfg.set_default_group("localhost", vec!["localhost".into()], AuthConfig::default());
+
+    tokio::spawn(async move {
+        let _ = remote::start_remote(remote_cfg).await;
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let mut local_cfg = LocalConfig::new(&TunnelType::Reverse);
+    local_cfg.remote_host = "localhost".into();
+    local_cfg.remote_quic_server_addr = quic_addr;
+    local_cfg.tls_cert = include_str!("../test_cert.pem").into();
+    local_cfg.local_tcp_server_addr = sse_backend;
+    local_cfg.tunnel_group = Some("localhost".into());
+    tokio::spawn(async move {
+        let _ = local::start_local(local_cfg).await;
+    });
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let mut client = TcpStream::connect(http_addr).await.unwrap();
+    client
+        .write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+
+    // Event-1 MUST arrive before gate is notified (proving unbuffered SSE streaming).
+    let mut acc = Vec::new();
+    let mut tmp = [0u8; 512];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let n = client.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "stream closed before event-1");
+            acc.extend_from_slice(&tmp[..n]);
+            if acc.windows(b"data: event-1".len()).any(|w| w == b"data: event-1") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("SSE event-1 should stream immediately without waiting for EOF");
+
+    gate.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let n = client.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            acc.extend_from_slice(&tmp[..n]);
+        }
+    })
+    .await
+    .expect("SSE stream should complete after event-2");
+
+    assert!(
+        acc.windows(b"data: event-2".len())
+            .any(|w| w == b"data: event-2"),
+        "missing event-2 in {}",
+        String::from_utf8_lossy(&acc)
+    );
+}
+
+#[tokio::test]
+async fn reverse_group_http2_prior_knowledge_multiplexed() {
+    use http_body_util::{BodyExt, Empty};
+    use hyper::body::Bytes;
+    use hyper::client::conn::http2;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let svc = spawn_tiny_http(b"h2-ok").await;
+    let http_addr = alloc_port().await;
+    let quic_addr = alloc_port().await;
+
+    let mut remote_cfg = RemoteConfig::new(&TunnelType::Reverse);
+    remote_cfg.tls_cert = include_str!("../test_cert.pem").into();
+    remote_cfg.tls_key = include_str!("../test_key.pem").into();
+    remote_cfg.quic_address = quic_addr;
+    remote_cfg.http_address = Some(http_addr);
+    remote_cfg.set_default_group("localhost", vec!["localhost".into()], AuthConfig::default());
+
+    tokio::spawn(async move {
+        let _ = remote::start_remote(remote_cfg).await;
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let mut local_cfg = LocalConfig::new(&TunnelType::Reverse);
+    local_cfg.remote_host = "localhost".into();
+    local_cfg.remote_quic_server_addr = quic_addr;
+    local_cfg.tls_cert = include_str!("../test_cert.pem").into();
+    local_cfg.local_tcp_server_addr = svc;
+    local_cfg.tunnel_group = Some("localhost".into());
+    tokio::spawn(async move {
+        let _ = local::start_local(local_cfg).await;
+    });
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let stream = TcpStream::connect(http_addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (sender, conn) = http2::handshake(TokioExecutor::new(), io).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // Fire 8 concurrent multiplexed HTTP/2 requests using `:authority` (no Host header).
+    let mut futs = Vec::new();
+    for i in 0..8 {
+        let mut s = sender.clone();
+        futs.push(tokio::spawn(async move {
+            s.ready().await.unwrap();
+            let req = hyper::Request::builder()
+                .method("GET")
+                .uri(format!("http://localhost/h2/{i}"))
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            let resp = s.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), hyper::StatusCode::OK);
+            assert!(
+                resp.headers().contains_key("x-request-id"),
+                "expected X-Request-Id header on H2 response"
+            );
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], b"h2-ok");
+        }));
+    }
+    for f in futs {
+        f.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reverse_group_jwt_dynamic_routing_and_admin_api() {
+    use sirang::remote::jwt::{sign_hs256, JwtClaims};
+
+    let svc_api = spawn_tiny_http(b"dynamic-api-ok").await;
+    let svc_jwt = spawn_tiny_http(b"dynamic-jwt-ok").await;
+
+    let http_addr = alloc_port().await;
+    let mgmt_addr = alloc_port().await;
+    let quic_addr = alloc_port().await;
+
+    let jwt_secret = "phase2-jwt-signing-secret";
+    let admin_token = "phase2-admin-secret";
+
+    let mut remote_cfg = RemoteConfig::new(&TunnelType::Reverse);
+    remote_cfg.tls_cert = include_str!("../test_cert.pem").into();
+    remote_cfg.tls_key = include_str!("../test_key.pem").into();
+    remote_cfg.quic_address = quic_addr;
+    remote_cfg.http_address = Some(http_addr);
+    remote_cfg.management_address = Some(mgmt_addr);
+    remote_cfg.admin_token = Some(admin_token.into());
+    remote_cfg.jwt_secret = Some(jwt_secret.into());
+    remote_cfg.set_default_group("localhost", vec!["localhost".into()], AuthConfig::default());
+
+    tokio::spawn(async move {
+        let _ = remote::start_remote(remote_cfg).await;
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 1. Admin endpoint rejects unauthenticated requests.
+    let (st, _) = http_get_raw(
+        mgmt_addr,
+        "GET /admin/groups HTTP/1.1\r\nHost: mgmt\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st, 401);
+
+    // 2. Dynamically create group "api" via Admin API.
+    let put_body = r#"{"hosts":["api.example.test"]}"#;
+    let put_req = format!(
+        "PUT /admin/groups/api HTTP/1.1\r\n\
+         Host: mgmt\r\n\
+         Authorization: Bearer {admin_token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{put_body}",
+        put_body.len()
+    );
+    let (st, resp) = http_get_raw(mgmt_addr, &put_req).await;
+    assert_eq!(st, 201, "resp={resp}");
+
+    // Connect local client to the newly created "api" group (no restart!).
+    let mut local_api = LocalConfig::new(&TunnelType::Reverse);
+    local_api.remote_host = "localhost".into();
+    local_api.remote_quic_server_addr = quic_addr;
+    local_api.tls_cert = include_str!("../test_cert.pem").into();
+    local_api.local_tcp_server_addr = svc_api;
+    local_api.tunnel_group = Some("api".into());
+    local_api.reconnect = false;
+    tokio::spawn(async move {
+        let _ = local::start_local(local_api).await;
+    });
+
+    // 3. Connect a second client using an HS256 JWT that dynamically provisions group + host!
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let jwt = sign_hs256(
+        jwt_secret.as_bytes(),
+        &JwtClaims {
+            sub: Some("tenant-7".into()),
+            group: "tenant-jwt".into(),
+            hosts: vec!["tenant-jwt.example.test".into()],
+            exp: now + 300,
+            nbf: None,
+            iat: Some(now),
+        },
+    )
+    .unwrap();
+
+    let mut local_jwt = LocalConfig::new(&TunnelType::Reverse);
+    local_jwt.remote_host = "localhost".into();
+    local_jwt.remote_quic_server_addr = quic_addr;
+    local_jwt.tls_cert = include_str!("../test_cert.pem").into();
+    local_jwt.local_tcp_server_addr = svc_jwt;
+    local_jwt.tunnel_group = Some("tenant-jwt".into());
+    local_jwt.authorization = Some(format!("Bearer {jwt}"));
+    local_jwt.reconnect = false;
+    tokio::spawn(async move {
+        let _ = local::start_local(local_jwt).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Both dynamically provisioned hosts serve traffic!
+    let (st, body) = http_get(http_addr, "api.example.test", "/v1").await;
+    assert_eq!(st, 200, "body={}", String::from_utf8_lossy(&body));
+    assert!(body
+        .windows(b"dynamic-api-ok".len())
+        .any(|w| w == b"dynamic-api-ok"));
+
+    let (st, body) = http_get(http_addr, "tenant-jwt.example.test", "/jwt").await;
+    assert_eq!(st, 200, "body={}", String::from_utf8_lossy(&body));
+    assert!(body
+        .windows(b"dynamic-jwt-ok".len())
+        .any(|w| w == b"dynamic-jwt-ok"));
+
+    // 4. Kick active clients in "api" via Admin API.
+    let kick_req = format!(
+        "DELETE /admin/groups/api/clients HTTP/1.1\r\n\
+         Host: mgmt\r\n\
+         Authorization: Bearer {admin_token}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    let (st, resp) = http_get_raw(mgmt_addr, &kick_req).await;
+    assert_eq!(st, 200, "resp={resp}");
+    assert!(resp.contains("\"kicked\":1"), "resp={resp}");
+
+    let (st, _) = http_get(http_addr, "api.example.test", "/v1").await;
+    assert_eq!(st, 502);
+
+    // 5. Delete group "api" via Admin API and verify metrics histogram buckets.
+    let del_req = format!(
+        "DELETE /admin/groups/api HTTP/1.1\r\n\
+         Host: mgmt\r\n\
+         Authorization: Bearer {admin_token}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    let (st, _) = http_get_raw(mgmt_addr, &del_req).await;
+    assert_eq!(st, 200);
+
+    let (st, metrics_text) = http_get_raw(
+        mgmt_addr,
+        "GET /metrics HTTP/1.1\r\nHost: mgmt\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(
+        metrics_text.contains("sirang_proxy_request_duration_seconds_bucket"),
+        "expected histogram buckets in metrics:\n{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("le=\"+Inf\""),
+        "expected +Inf bucket in metrics:\n{metrics_text}"
+    );
+    // Kicked client count must reconcile active_clients gauge back to 0!
+    assert!(
+        metrics_text.contains("sirang_tunnel_group_active_clients{group=\"api\"} 0"),
+        "expected active_clients gauge for kicked group 'api' to be 0:\n{metrics_text}"
+    );
+
+    // 6. Oversized Admin PUT body (> 64 KiB) rejected with 413 without OOM.
+    let huge = "a".repeat(70 * 1024);
+    let huge_req = format!(
+        "PUT /admin/groups/huge HTTP/1.1\r\n\
+         Host: mgmt\r\n\
+         Authorization: Bearer {admin_token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{huge}",
+        huge.len()
+    );
+    let (st, _) = http_get_raw(mgmt_addr, &huge_req).await;
+    assert_eq!(st, 413);
+}
